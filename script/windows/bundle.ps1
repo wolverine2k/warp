@@ -193,8 +193,18 @@ if ($env:PREPARED_BUNDLED_RESOURCES_DIR) {
     }
     New-Item -ItemType Directory -Path (Split-Path -Parent $BUNDLED_RESOURCES_DIR) -Force | Out-Null
     Copy-Item -Path $env:PREPARED_BUNDLED_RESOURCES_DIR -Destination $BUNDLED_RESOURCES_DIR -Recurse -Force
+    $SchemaOutput = Join-Path $BUNDLED_RESOURCES_DIR 'settings_schema.json'
+    $BuiltExe = Join-Path $CARGO_TARGET_OUTPUT_DIR $BINARY_NAME
+    if ($env:SKIP_SETTINGS_SCHEMA -ne '1' -and (-Not (Test-Path $SchemaOutput -PathType Leaf) -or (Get-Item $SchemaOutput).Length -eq 0) -and (Test-Path $BuiltExe -PathType Leaf)) {
+        Write-Output "Generating settings schema at $SchemaOutput"
+        $Process = Start-Process -FilePath $BuiltExe -ArgumentList @('dump-settings-schema', $SchemaOutput) -NoNewWindow -PassThru -Wait
+        if ($Process.ExitCode -ne 0) {
+            Write-Error "Failed to generate settings schema: executable exited with code $($Process.ExitCode)"
+            exit 1
+        }
+    }
 } else {
-    & "$WINDOWS_INSTALLER_DIR\prepare_bundled_resources.ps1" -DestinationDir "$BUNDLED_RESOURCES_DIR" -Channel "$CHANNEL" -CargoProfile "$CARGO_PROFILE"
+    & "$WINDOWS_INSTALLER_DIR\prepare_bundled_resources.ps1" -DestinationDir "$BUNDLED_RESOURCES_DIR" -Channel "$CHANNEL"
     if (-Not $?) {
         Write-Error "Failed to prepare bundled resources"
         exit 1

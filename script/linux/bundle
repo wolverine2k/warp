@@ -395,8 +395,12 @@ if [[ "$ARTIFACT" == "cli" || "$ARTIFACT" == "warpctrl" || "$ARTIFACT" == "tui" 
     fi
     rm -rf "$BUNDLED_RESOURCES_DIR"
     cp -R "$PREPARED_BUNDLED_RESOURCES_DIR" "$BUNDLED_RESOURCES_DIR"
+    if [[ "${SKIP_SETTINGS_SCHEMA:-}" != "1" && ! -s "$BUNDLED_RESOURCES_DIR/settings_schema.json" && -x "$EXECUTABLE_PATH" ]]; then
+      echo "Generating settings schema at $BUNDLED_RESOURCES_DIR/settings_schema.json"
+      "$EXECUTABLE_PATH" dump-settings-schema "$BUNDLED_RESOURCES_DIR/settings_schema.json"
+    fi
   else
-    "$WORKSPACE_ROOT_DIR/script/prepare_bundled_resources" "$BUNDLED_RESOURCES_DIR" "$RELEASE_CHANNEL" "$CARGO_PROFILE"
+    "$WORKSPACE_ROOT_DIR/script/prepare_bundled_resources" "$BUNDLED_RESOURCES_DIR" "$RELEASE_CHANNEL"
   fi
 fi
 
