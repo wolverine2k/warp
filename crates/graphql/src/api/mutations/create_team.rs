@@ -1,8 +1,9 @@
+use warp_graphql_schema::schema;
+
 use crate::error::UserFacingError;
 use crate::object::CloudObjectEventEntrypoint;
 use crate::request_context::RequestContext;
 use crate::response_context::ResponseContext;
-use crate::schema;
 use crate::workspace::Workspace;
 
 /*
@@ -16,6 +17,7 @@ mutation CreateTeam($input: CreateTeamInput!, $request_context: RequestContext!)
           uid
           email
           role
+          isDisabled
         }
         teams {
           uid
@@ -24,6 +26,7 @@ mutation CreateTeam($input: CreateTeamInput!, $request_context: RequestContext!)
             uid
             email
             role
+            isDisabled
           }
         }
         billingMetadata {
@@ -80,7 +83,6 @@ mutation CreateTeam($input: CreateTeamInput!, $request_context: RequestContext!)
         }
         settings {
           isDiscoverable
-          isInviteLinkEnabled
           llmSettings {
             enabled
           }
@@ -93,14 +95,10 @@ mutation CreateTeam($input: CreateTeamInput!, $request_context: RequestContext!)
           }
         }
         hasBillingHistory
-        inviteCode
         pendingEmailInvites {
           email
           expired
-        }
-        inviteLinkDomainRestrictions {
-          uid
-          domain
+          teamUid
         }
         stripeCustomerId
         isEligibleForDiscovery

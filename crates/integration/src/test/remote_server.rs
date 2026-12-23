@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use settings::Setting as _;
-use warp::features::FeatureFlag;
 use warp::integration_testing::remote_server::{
     assert_command_executor_is_remote_server, assert_remote_server_connected,
     assert_remote_server_has_navigated, assert_remote_server_loaded_repo_metadata_directory,
@@ -16,17 +15,18 @@ use warp::integration_testing::subshell::{
     wait_for_remote_server_password_prompt,
 };
 use warp::integration_testing::terminal::util::{
-    current_shell_starter_and_version, ExpectedExitStatus,
+    ExpectedExitStatus, current_shell_starter_and_version,
 };
 use warp::integration_testing::terminal::{
     execute_command_for_single_terminal_in_tab, run_completer,
     wait_until_bootstrapped_single_pane_for_tab,
 };
-use warp::terminal::shell::ShellType;
 use warp::terminal::warpify::settings::{SshExtensionInstallMode, SshExtensionInstallModeSetting};
+use warp_features::FeatureFlag;
+use warp_terminal::shell::ShellType;
 use warpui_core::integration::TestStep;
 
-use super::{new_builder, Builder};
+use super::{Builder, new_builder};
 
 /// Common builder configuration for remote server tests: enables the
 /// `SshRemoteServer` feature flag for these tests and sets the install mode to

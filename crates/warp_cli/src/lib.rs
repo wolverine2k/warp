@@ -6,7 +6,7 @@ use std::{env, fmt};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use url::Url;
 use warp_core::channel::{Channel, ChannelState};
-use warp_core::features::FeatureFlag;
+use warp_features::FeatureFlag;
 
 use crate::agent::OutputFormat;
 
@@ -22,9 +22,11 @@ pub use sort_order::SortOrderArg;
 pub mod agent;
 pub mod api_key;
 pub mod completions;
+pub mod computer_use_mcp;
 pub mod config_file;
 mod date_time;
 pub mod environment;
+pub mod environment_checkout;
 pub mod federate;
 pub mod harness_support;
 pub mod integration;
@@ -34,17 +36,26 @@ pub mod mcp;
 pub mod memory_store;
 pub mod model;
 pub mod provider;
+pub mod runner;
 pub mod schedule;
 pub mod secret;
 pub mod share;
 pub mod task;
+// Each of these variables is injected under both its `OZ_` and its `WARP_` name, carrying the
+// identical value. Read sites still use the `OZ_` names.
 pub const OZ_RUN_ID_ENV: &str = "OZ_RUN_ID";
+pub const WARP_RUN_ID_ENV: &str = "WARP_RUN_ID";
 pub const OZ_PARENT_RUN_ID_ENV: &str = "OZ_PARENT_RUN_ID";
+pub const WARP_PARENT_RUN_ID_ENV: &str = "WARP_PARENT_RUN_ID";
 pub const OZ_CLI_ENV: &str = "OZ_CLI";
+pub const WARP_CLI_ENV: &str = "WARP_CLI";
 pub const OZ_HARNESS_ENV: &str = "OZ_HARNESS";
+pub const WARP_HARNESS_ENV: &str = "WARP_HARNESS";
 pub const SERVER_ROOT_URL_OVERRIDE_ENV: &str = "WARP_SERVER_ROOT_URL";
 pub const WS_SERVER_URL_OVERRIDE_ENV: &str = "WARP_WS_SERVER_URL";
 pub const SESSION_SHARING_SERVER_URL_OVERRIDE_ENV: &str = "WARP_SESSION_SHARING_SERVER_URL";
+pub const PREWARMED_SANDBOX_CONTROL_URL_OVERRIDE_ENV: &str = "WARP_PREWARMED_SANDBOX_CONTROL_URL";
+pub const WARP_PREWARMED_SANDBOX_ID_ENV: &str = "WARP_PREWARMED_SANDBOX_ID";
 
 const LOCAL_WARP_DISPLAY_NAME: &str = "Local-Warp";
 const LOCAL_WARP_ABOUT: &str = "Local-Warp is a fork of warp/openwarp supporting Bring Your Own Key (BYOK) and Bring Your Own Provider (BYOP).";
@@ -94,7 +105,12 @@ pub struct RemoteServerIdentityArgs {
 #[derive(Debug, Default, Clone, clap::Args)]
 pub struct GlobalOptions {
     /// API key for server authentication.
-    #[arg(long = "api-key", global = true, env = "WARP_API_KEY")]
+    #[arg(
+        long = "api-key",
+        global = true,
+        env = "WARP_API_KEY",
+        hide_env_values = true
+    )]
     pub api_key: Option<String>,
 
     /// Set the output format.
@@ -126,7 +142,7 @@ Use the CLI to:
 * Manage the environments that cloud agents run in
 * Upload secrets to Oz's secure storage"#
 )]
-#[clap(args_conflicts_with_subcommands = true)]
+#[clap(subcommand_precedence_over_arg = true)]
 pub struct Args {
     #[clap(flatten)]
     global_options: GlobalOptions,
@@ -276,6 +292,15 @@ impl Args {
                     }
                 }
 
+                if !FeatureFlag::CloudAgentRunners.is_enabled() {
+                    let args: Vec<String> = env::args().collect();
+                    if args.len() > 1 && args[1] == "runner" {
+                        eprintln!("error: unrecognized subcommand 'runner'\n");
+                        eprintln!("For more information, try '--help'");
+                        std::process::exit(2);
+                    }
+                }
+
                 let command = Self::clap_command();
 
                 command.try_get_matches()
@@ -327,6 +352,20 @@ impl Args {
         if !FeatureFlag::AmbientAgentsCommandLine.is_enabled() {
             command = command.mut_subcommand("agent", |agent_cmd| {
                 agent_cmd.mut_subcommand("run-cloud", |c| c.hide(true))
+            });
+        }
+
+        // Hide the third-party harness flags on `run-cloud` when the harness
+        // feature is off, so `--help` matches the runtime gating (a non-oz
+        // `--harness` is rejected unless AgentHarness is enabled).
+        if !FeatureFlag::AgentHarness.is_enabled() {
+            command = command.mut_subcommand("agent", |agent_cmd| {
+                agent_cmd.mut_subcommand("run-cloud", |cloud_cmd| {
+                    cloud_cmd
+                        .mut_arg("harness", |arg| arg.hide(true))
+                        .mut_arg("claude_auth_secret", |arg| arg.hide(true))
+                        .mut_arg("codex_auth_secret", |arg| arg.hide(true))
+                })
             });
         }
 
@@ -382,6 +421,11 @@ impl Args {
         }
 
         command = apply_channel_branding(command);
+
+        // Hide the runner subcommand from help text.
+        if !FeatureFlag::CloudAgentRunners.is_enabled() {
+            command = command.mut_subcommand("runner", |c| c.hide(true));
+        }
 
         // Wire up `--version` / `-V` using the same version metadata used elsewhere in the
         // app, so the CLI reports the build's release tag.
@@ -479,14 +523,6 @@ pub enum WorkerCommand {
     #[cfg(unix)]
     TerminalServer(TerminalServerArgs),
 
-    /// Run this process as the plugin host rather than the main app.
-    #[cfg(feature = "plugin_host")]
-    #[clap(long_flag = "plugin-host")]
-    PluginHost {
-        #[clap(flatten)]
-        parent: ParentOpts,
-    },
-
     /// Run the minidump server.
     #[clap(hide = true)]
     MinidumpServer {
@@ -507,6 +543,23 @@ pub enum WorkerCommand {
     #[cfg(not(target_family = "wasm"))]
     #[clap(hide = true)]
     RemoteServerDaemon(RemoteServerIdentityArgs),
+
+    /// Connect an Agent Client Protocol agent's stdin/stdout to the loopback socket the agent
+    /// driver is listening on. Run from the driver's terminal session so the agent inherits the
+    /// shell state established by environment setup commands.
+    #[cfg(not(target_family = "wasm"))]
+    #[clap(hide = true)]
+    AcpBridge {
+        /// File the driver wrote with the address to connect to, the token to present, and the
+        /// agent command line.
+        #[clap(long = "launch-file")]
+        launch_file: std::path::PathBuf,
+    },
+
+    /// Serve computer-use tools to an external agent harness over MCP on stdin/stdout.
+    #[cfg(not(target_family = "wasm"))]
+    #[clap(hide = true)]
+    ComputerUseMcp(computer_use_mcp::ComputerUseMcpArgs),
 
     /// Run a headless ripgrep search worker.
     #[cfg(not(target_family = "wasm"))]
@@ -536,6 +589,9 @@ pub enum CliCommand {
     /// Manage cloud environments.
     #[command(subcommand)]
     Environment(crate::environment::EnvironmentCommand),
+
+    #[command(hide = true)]
+    EnvironmentCheckout(crate::environment_checkout::EnvironmentCheckoutArgs),
 
     /// Manage MCP servers.
     #[command(subcommand)]
@@ -594,6 +650,10 @@ pub enum CliCommand {
     /// Manage API keys.
     #[command(subcommand)]
     ApiKey(crate::api_key::ApiKeyCommand),
+
+    /// Manage cloud agent runners.
+    #[command(subcommand)]
+    Runner(crate::runner::RunnerCommand),
 }
 
 impl CliCommand {
@@ -602,6 +662,7 @@ impl CliCommand {
         match self {
             CliCommand::Agent(command) => command.as_str_for_tracing(),
             CliCommand::Environment(command) => command.as_str_for_tracing(),
+            CliCommand::EnvironmentCheckout(_) => "environment_checkout",
             CliCommand::MCP(command) => command.as_str_for_tracing(),
             CliCommand::Run(command) => command.as_str_for_tracing(),
             CliCommand::Model(command) => command.as_str_for_tracing(),
@@ -618,6 +679,7 @@ impl CliCommand {
             CliCommand::ApiKey(command) => command.as_str_for_tracing(),
             CliCommand::MemoryStore(command) => command.as_str_for_tracing(),
             CliCommand::Memory(command) => command.as_str_for_tracing(),
+            CliCommand::Runner(command) => command.as_str_for_tracing(),
         }
     }
 }
@@ -631,6 +693,44 @@ pub enum Command {
     /// Commands that make up the Warp CLI.
     #[clap(flatten)]
     CommandLine(Box<CliCommand>),
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[command(hide = true)]
+    PublishVerifiedCommit {
+        #[arg(short = 'F', long, required_unless_present = "rewrite_stack")]
+        message_file: Option<std::path::PathBuf>,
+        /// Remote base branch, required only when publishing a new branch.
+        #[arg(long)]
+        base: Option<String>,
+        /// Publish a resolved merge of this same-repository pull request's base into its head.
+        #[arg(long, conflicts_with = "base", value_parser = clap::value_parser!(i32).range(1..))]
+        merge_pr: Option<i32>,
+        /// Publish signed replacements for an existing PR stack.
+        ///
+        /// The JSON plan has base_branch, base_oid, and layers (in topological order, bottom to
+        /// top). Each layer has pr, branch (head name), before (remote head OID), prepared (local
+        /// head OID), and an optional base_branch (defaulting to the preceding layer or
+        /// plan.base_branch). Supports multiple commits per PR, commit-count changes (squash,
+        /// split, or dropped commits), merge commits in original PRs, and branching stacks.
+        /// Prepare one or more linear local commits per layer on base_oid or its parent layer's
+        /// prepared head. The installation bot signs and authors every replacement; preserve
+        /// co-author credit in the prepared commit messages. Requires verified bot-authored
+        /// originals unless `--allow-reauthor` is passed (human or unverified commits that are
+        /// proven merged base ancestors being dropped are ignored). Without `--allow-reauthor`,
+        /// any other human-authored or unverified commit stops the rewrite before signing, even
+        /// when the PR tip is bot-authored. Do not push the prepared commits. Local branches and
+        /// worktrees are not updated.
+        #[arg(long, conflicts_with_all = ["message_file", "base", "merge_pr"])]
+        rewrite_stack: Option<std::path::PathBuf>,
+        /// Allow `--rewrite-stack` to re-author human-authored or unverified original PR commits
+        /// as the installation bot. Preserve original author credit in `Co-authored-by` trailers.
+        #[arg(
+            long,
+            requires = "rewrite_stack",
+            conflicts_with_all = ["message_file", "base", "merge_pr"]
+        )]
+        allow_reauthor: bool,
+    },
 
     /// Generate shell completions for your shell to stdout.
     ///
@@ -658,6 +758,12 @@ pub enum Command {
     /// Print debugging information and exit.
     #[clap(long_flag = "dump-debug-info")]
     DumpDebugInfo,
+    /// Print the JSON schema for the current Warp channel's settings and exit.
+    #[cfg(not(target_family = "wasm"))]
+    DumpSettingsSchema {
+        /// Write the schema to this path instead of standard output.
+        output_path: Option<std::path::PathBuf>,
+    },
 
     /// Print telemetry events in production and exit.
     #[clap(long_flag = "print-telemetry-events", hide = true)]
@@ -671,7 +777,11 @@ impl Command {
         match self {
             Command::Worker(_) => false,
             Command::CommandLine(_) | Command::DumpDebugInfo => true,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Command::PublishVerifiedCommit { .. } => true,
             Command::Completions { .. } => true,
+            #[cfg(not(target_family = "wasm"))]
+            Command::DumpSettingsSchema { output_path } => output_path.is_none(),
             #[cfg(not(target_family = "wasm"))]
             Command::PrintTelemetryEvents => true,
         }

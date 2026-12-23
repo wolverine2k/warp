@@ -10,13 +10,13 @@ pub mod probe;
 
 use std::collections::HashMap;
 
-use ai::local_provider::{llm_id, AgentProviderSecrets};
+use ai::llm_provider::LLMProvider;
+use ai::local_provider::{AgentProviderSecrets, llm_id};
 use settings::Setting;
 use warpui::{AppContext, SingletonEntity};
 
 use crate::ai::llms::{
-    AvailableLLMs, DisableReason, LLMContextWindow, LLMInfo, LLMProvider, LLMUsageMetadata,
-    ModelsByFeature,
+    AvailableLLMs, DisableReason, LLMContextWindow, LLMInfo, LLMUsageMetadata, ModelsByFeature,
 };
 use crate::settings::{AISettings, AgentProvider};
 

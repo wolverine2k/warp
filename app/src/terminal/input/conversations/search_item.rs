@@ -2,18 +2,18 @@
 
 use fuzzy_match::FuzzyMatchResult;
 use ordered_float::OrderedFloat;
+use warp_core::ui::appearance::Appearance;
 use warp_core::ui::theme::Fill;
+use warp_search_core::item::SearchItem;
+use warp_search_core::result_renderer::ItemHighlightState;
 use warpui::elements::{ConstrainedBox, Container, Highlight, ParentElement, Shrinkable, Text};
 use warpui::fonts::{Properties, Style, Weight};
 use warpui::prelude::{Align, CrossAxisAlignment, Flex, MainAxisAlignment, MainAxisSize};
 use warpui::text_layout::ClipConfig;
 use warpui::{AppContext, Element, SingletonEntity};
 
-use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::agent_conversations_model::AgentConversationEntry;
 use crate::ai::conversation_status_ui::render_status_element;
-use crate::appearance::Appearance;
-use crate::search::{ItemHighlightState, SearchItem};
 use crate::terminal::input::conversations::AcceptConversation;
 use crate::terminal::input::inline_menu::styles as inline_styles;
 use crate::util::time_format::format_approx_duration_from_now_utc;
@@ -24,14 +24,16 @@ pub(super) struct ConversationSearchItem {
     entry: AgentConversationEntry,
     name_match_result: Option<FuzzyMatchResult>,
     score: OrderedFloat<f64>,
+    is_open_elsewhere: bool,
 }
 
 impl ConversationSearchItem {
-    pub fn new(entry: AgentConversationEntry) -> Self {
+    pub fn new(entry: AgentConversationEntry, is_open_elsewhere: bool) -> Self {
         Self {
             entry,
             name_match_result: None,
             score: OrderedFloat(f64::MIN),
+            is_open_elsewhere,
         }
     }
 
@@ -76,19 +78,9 @@ impl SearchItem for ConversationSearchItem {
         let primary_text_color = inline_styles::primary_text_color(theme, background_color.into());
         let secondary_text_color = theme.disabled_text_color(background_color.into());
 
-        let active_agent_views = ActiveAgentViewsModel::as_ref(app);
-        let open_terminal_view_id =
-            active_agent_views.get_terminal_view_id_for_entry(&self.entry, app);
-        let focused_terminal_view_id = app
-            .windows()
-            .active_window()
-            .and_then(|window_id| active_agent_views.get_focused_terminal_view_id(window_id));
-
         let secondary_suffix = " open in different pane";
         let title = &self.entry.display.title;
-        let should_show_suffix = open_terminal_view_id
-            .is_some_and(|terminal_view_id| Some(terminal_view_id) != focused_terminal_view_id);
-        let full_text = if should_show_suffix {
+        let full_text = if self.is_open_elsewhere {
             format!("{title}{secondary_suffix}")
         } else {
             title.clone()
@@ -98,16 +90,16 @@ impl SearchItem for ConversationSearchItem {
             .with_color(primary_text_color.into())
             .with_clip(ClipConfig::ellipsis());
 
-        if let Some(name_match) = &self.name_match_result {
-            if !name_match.matched_indices.is_empty() {
-                name_text = name_text.with_single_highlight(
-                    Highlight::new().with_properties(Properties::default().weight(Weight::Bold)),
-                    name_match.matched_indices.clone(),
-                );
-            }
+        if let Some(name_match) = &self.name_match_result
+            && !name_match.matched_indices.is_empty()
+        {
+            name_text = name_text.with_single_highlight(
+                Highlight::new().with_properties(Properties::default().weight(Weight::Bold)),
+                name_match.matched_indices.clone(),
+            );
         }
 
-        if should_show_suffix {
+        if self.is_open_elsewhere {
             let secondary_range = title.len()..(title.len() + secondary_suffix.len());
             name_text = name_text.with_single_highlight(
                 Highlight::new()
@@ -164,6 +156,7 @@ impl SearchItem for ConversationSearchItem {
     fn accept_result(&self) -> Self::Action {
         AcceptConversation {
             item_id: self.entry.id,
+            is_open_elsewhere: self.is_open_elsewhere,
         }
     }
 

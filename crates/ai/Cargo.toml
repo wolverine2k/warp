@@ -1,7 +1,7 @@
 [package]
 name = "ai"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 publish.workspace = true
 license.workspace = true
 
@@ -12,7 +12,9 @@ test-util = []
 crash_reporting = ["dep:sentry"]
 
 [dependencies]
+ai_types.workspace = true
 async-channel.workspace = true
+async-lock.workspace = true
 base64.workspace = true
 async-trait.workspace = true
 bincode.workspace = true
@@ -20,10 +22,12 @@ bytes.workspace = true
 cfg-if.workspace = true
 computer_use.workspace = true
 dunce.workspace = true
+globset.workspace = true
 prost-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+settings_value.workspace = true
 string-offset.workspace = true
 typed-path.workspace = true
 anyhow.workspace = true
@@ -31,6 +35,7 @@ base16ct = "0.2.0"
 streaming-iterator.workspace = true
 instant.workspace = true
 itertools.workspace = true
+indexmap = { version = "2.0.2", features = ["serde"] }
 rayon.workspace = true
 ignore = "0.4.23"
 line-span = "0.1.5"
@@ -55,7 +60,11 @@ tokio = { workspace = true, features = ["rt"] }
 futures.workspace = true
 generic-array = "0.14.7"
 derivative.workspace = true
+hex.workspace = true
+warp_cli.workspace = true
+warp_features.workspace = true
 warp_core.workspace = true
+warp_errors.workspace = true
 warp_terminal.workspace = true
 warp_util.workspace = true
 chrono.workspace = true
@@ -68,14 +77,17 @@ url.workspace = true
 reqwest.workspace = true
 reqwest-eventsource.workspace = true
 tempfile.workspace = true
+yaml-rust.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 async-fs.workspace = true
+async-process.workspace = true
 arborium.workspace = true
 base64.workspace = true
+command.workspace = true
 http_client.workspace = true
 languages.workspace = true
 rand.workspace = true
@@ -88,6 +100,7 @@ notify-debouncer-full.workspace = true
 [dev-dependencies]
 filetime = "0.2.25"
 mockito.workspace = true
+prost.workspace = true
 serial_test = "3"
 tempfile.workspace = true
 virtual-fs.workspace = true

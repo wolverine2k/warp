@@ -3,7 +3,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::{DateTime, FixedOffset, Local};
 use pathfinder_geometry::vector::vec2f;
+use warp_core::channel::{Channel, ChannelState};
+use warp_core::ui::appearance::Appearance;
 use warp_core::ui::theme::color::internal_colors;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::clipboard::ClipboardContent;
 use warpui::color::ColorU;
 use warpui::elements::{
@@ -20,14 +23,11 @@ use warpui::{
     AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle,
 };
 
-use super::settings_page::{
-    render_page_title, MatchData, PageType, SettingsPageMeta, SettingsPageViewHandle,
-    SettingsWidget, HEADER_FONT_SIZE, PAGE_PADDING,
-};
 use super::SettingsSection;
-use crate::appearance::Appearance;
-use crate::auth::AuthStateProvider;
-use crate::channel::{Channel, ChannelState};
+use super::settings_page::{
+    HEADER_FONT_SIZE, MatchData, PAGE_PADDING, PageType, SettingsPageMeta, SettingsPageViewHandle,
+    SettingsWidget, render_page_title,
+};
 use crate::menu::{Event as MenuEvent, Event, Menu, MenuItem, MenuItemFields};
 use crate::server::block::Block;
 use crate::server::server_api::block::BlockClient;
@@ -35,8 +35,7 @@ use crate::view_components::ToastFlavor;
 
 const SCROLLBAR_WIDTH: ScrollbarWidth = ScrollbarWidth::Auto;
 
-const UNSHARE_BLOCK_CONFIRMATION_DIALOG_TEXT: &str =
-    "Are you sure you want to unshare this block?\n\
+const UNSHARE_BLOCK_CONFIRMATION_DIALOG_TEXT: &str = "Are you sure you want to unshare this block?\n\
 \nIt will no longer be accessible by link and will be permanently deleted from Warp servers.";
 
 #[derive(Clone, Debug)]
@@ -475,7 +474,7 @@ impl ShowBlocksView {
     ) {
         match result {
             Ok(mut blocks) => {
-                blocks.sort_by(|b1, b2| b2.time_started.cmp(&b1.time_started));
+                blocks.sort_by_key(|block| std::cmp::Reverse(block.time_started));
 
                 self.get_blocks_for_user_status = GetBlocksForUserRequestState::Done(blocks)
             }
@@ -507,25 +506,24 @@ impl ShowBlocksView {
     }
 
     pub fn confirm_unshare(&mut self, ctx: &mut ViewContext<Self>) {
-        if let Some(selected_index) = self.pending_unshared_block_index.take() {
-            if let GetBlocksForUserRequestState::Done(blocks) = &mut self.get_blocks_for_user_status
-            {
-                // Only attempt to unshare if there isn't already an inflight request to unshare
-                // the block.
-                let user_block = &mut blocks[selected_index];
-                if !matches!(
-                    user_block.unshare_request_status,
-                    UnshareBlockRequestState::InFlight
-                ) {
-                    user_block.unshare_request_status = UnshareBlockRequestState::InFlight;
+        if let Some(selected_index) = self.pending_unshared_block_index.take()
+            && let GetBlocksForUserRequestState::Done(blocks) = &mut self.get_blocks_for_user_status
+        {
+            // Only attempt to unshare if there isn't already an inflight request to unshare
+            // the block.
+            let user_block = &mut blocks[selected_index];
+            if !matches!(
+                user_block.unshare_request_status,
+                UnshareBlockRequestState::InFlight
+            ) {
+                user_block.unshare_request_status = UnshareBlockRequestState::InFlight;
 
-                    let block_client = self.block_client.clone();
-                    let block_id = user_block.id.clone();
-                    let _ = ctx.spawn(
-                        async move { (block_client.unshare_block(block_id).await, selected_index) },
-                        Self::on_block_unshare_complete,
-                    );
-                }
+                let block_client = self.block_client.clone();
+                let block_id = user_block.id.clone();
+                let _ = ctx.spawn(
+                    async move { (block_client.unshare_block(block_id).await, selected_index) },
+                    Self::on_block_unshare_complete,
+                );
             }
         }
         ctx.notify();
@@ -541,10 +539,7 @@ impl ShowBlocksView {
         (request_result, block_index): (Result<()>, usize),
         ctx: &mut ViewContext<Self>,
     ) {
-        log::info!(
-            "on_block_unshare_complete with result {:?}",
-            &request_result
-        );
+        log::info!("on_block_unshare_complete with result {:?}", request_result);
         if let GetBlocksForUserRequestState::Done(blocks) = &mut self.get_blocks_for_user_status {
             let user_block = &mut blocks[block_index];
             match request_result {
@@ -801,7 +796,7 @@ impl SettingsWidget for ShowBlocksWidget {
 
         let header = render_page_title("Shared blocks", HEADER_FONT_SIZE, appearance);
         let col = Flex::column()
-            .with_child(Container::new(header).with_margin_bottom(24.).finish())
+            .with_child(header)
             .with_child(Expanded::new(1., stack.finish()).finish());
 
         col.finish()

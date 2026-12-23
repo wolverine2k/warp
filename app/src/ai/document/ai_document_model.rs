@@ -7,46 +7,44 @@ use std::time::Duration;
 
 use ai::agent::orchestration_config::{OrchestrationConfig, OrchestrationConfigStatus};
 use ai::diff_validation::DiffDelta;
-// TODO(vorporeal): Remove this re-export at some point.
-pub use ai::document::{AIDocumentId, AIDocumentVersion};
+use ai::document::{AIDocumentId, AIDocumentVersion, DEFAULT_PLANNING_DOCUMENT_TITLE};
+use ai_types::{AIAgentActionId, AIConversationId};
 use chrono::{DateTime, Local, Utc};
+use cloud_object_models::{CloudFolder, CloudNotebookModel, NotebookId};
+use cloud_objects::cloud_object::{CloudObjectEventEntrypoint, Owner};
+use cloud_objects::drive::CloudObjectTypeAndId;
+use cloud_objects::ids::{ClientId, ServerId, SyncId};
 use itertools::Itertools;
 use uuid::Uuid;
+use warp_core::ui::appearance::Appearance;
 use warp_editor::model::RichTextEditorModel;
 use warp_editor::render::model::RichTextStyles;
+use warp_errors::{ReportErrorLogMode, report_error};
 use warp_multi_agent_api as maa_api;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::color::ColorU;
 use warpui::{AppContext, Entity, EntityId, ModelContext, ModelHandle, SingletonEntity, WindowId};
 
-use crate::ai::agent::conversation::AIConversationId;
-use crate::ai::agent::AIAgentActionId;
-use crate::ai::ai_document_view::DEFAULT_PLANNING_DOCUMENT_TITLE;
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::appearance::Appearance;
-use crate::auth::auth_state::AuthStateProvider;
+use crate::cloud_object::CloudObject;
 use crate::cloud_object::model::persistence::{CloudModel, CloudModelEvent};
-use crate::cloud_object::{CloudObject, CloudObjectEventEntrypoint, Owner};
-use crate::drive::folders::CloudFolder;
-use crate::drive::CloudObjectTypeAndId;
 use crate::global_resource_handles::GlobalResourceHandlesProvider;
 use crate::notebooks::editor::model::{
     FileLinkResolutionContext, NotebooksEditorModel, RichTextEditorModelEvent,
 };
 use crate::notebooks::editor::rich_text_styles;
 use crate::notebooks::file::MarkdownDisplayMode;
-use crate::notebooks::{CloudNotebookModel, NotebookId};
 use crate::persistence::ModelEvent;
 use crate::server::cloud_objects::update_manager::{
     InitiatedBy, ObjectOperation, OperationSuccessType, UpdateManager, UpdateManagerEvent,
 };
-use crate::server::ids::{ClientId, ServerId, SyncId};
 use crate::settings::FontSettings;
-use crate::terminal::model::session::active_session::ActiveSession;
-use crate::terminal::model::session::Session;
 use crate::terminal::TerminalView;
+use crate::terminal::model::session::Session;
+use crate::terminal::model::session::active_session::ActiveSession;
 use crate::throttle::throttle;
-use crate::workspaces::user_workspaces::UserWorkspaces;
+use crate::workspaces::user_workspaces::{SoleTeamError, UserWorkspaces};
 
 /// The frequency at which we check for modifications and save the AI document to the server.
 /// Uses the same 2-second period as notebooks for consistency.
@@ -159,6 +157,15 @@ pub enum AIDocumentUpdateSource {
     Restoration,
 }
 
+/// Whether a document's editor lays its content out up front or on first render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutTiming {
+    /// Lay out whenever the content changes.
+    Eager,
+    /// Defer layout to the first render, so content that is never opened is never font-shaped.
+    Lazy,
+}
+
 /// Queued plan-card edit; cleared once it piggybacks onto an outbound query.
 #[derive(Debug, Clone)]
 pub struct DirtyOrchestrationEvent {
@@ -227,7 +234,7 @@ impl AIDocumentModel {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui", feature = "test-util")))]
     pub fn new_for_test() -> Self {
         let (save_tx, _save_rx) = async_channel::unbounded();
         Self {
@@ -323,8 +330,9 @@ impl AIDocumentModel {
                 }
                 AIDocumentSaveStatus::NotSaved => {
                     if !self.sync_to_warp_drive(document_id, ctx) {
-                        log::error!(
-                            "Failed to publish plan document {document_id} to Warp Drive before child-agent launch."
+                        report_error!(
+                            "Failed to publish plan document to Warp Drive before child-agent launch.",
+                            extra: { "document_id" => %document_id }
                         );
                     } else if !self.get_document_save_status(&document_id).is_saved() {
                         awaiting_server_backing.push(document_id);
@@ -416,7 +424,8 @@ impl AIDocumentModel {
             | CloudModelEvent::ObjectPermissionsUpdated { .. }
             | CloudModelEvent::ObjectForceExpanded { .. }
             | CloudModelEvent::ObjectCreated { .. }
-            | CloudModelEvent::NotebookEditorChangedFromServer { .. } => {}
+            | CloudModelEvent::NotebookEditorChangedFromServer { .. }
+            | CloudModelEvent::EnvironmentLastTaskRunTimestampsUpdated => {}
         }
     }
     /// Reconciles one server-backed notebook with its loaded AI document.
@@ -527,6 +536,7 @@ impl AIDocumentModel {
             conversation_id,
             file_link_resolution_context,
             Local::now(),
+            LayoutTiming::Eager,
             ctx,
         );
         id
@@ -551,6 +561,9 @@ impl AIDocumentModel {
             conversation_id,
             file_link_resolution_context,
             Local::now(),
+            // Agent-context hydration does not open a document view, so skip font shaping until
+            // a view actually renders it.
+            LayoutTiming::Lazy,
             ctx,
         );
 
@@ -623,9 +636,11 @@ impl AIDocumentModel {
         conversation_id: AIConversationId,
         file_link_resolution_context: Option<FileLinkResolutionContext>,
         created_at: DateTime<Local>,
+        layout_timing: LayoutTiming,
         ctx: &mut ModelContext<Self>,
     ) {
-        let editor = Self::create_editor_model(content, file_link_resolution_context, ctx);
+        let editor =
+            Self::create_editor_model(content, file_link_resolution_context, layout_timing, ctx);
 
         // Subscribe to editor content changes
         ctx.subscribe_to_model(&editor, move |me, _, event, ctx| {
@@ -664,6 +679,8 @@ impl AIDocumentModel {
     ///
     /// This is keyed by (conversation_id, action_id, document_index) so that streaming updates
     /// for the same tool call map to the same document.
+    ///
+    /// `will_auto_open` is true when the caller is about to open this document's pane.
     pub fn get_or_create_streaming_document_for_create_documents(
         &mut self,
         conversation_id: AIConversationId,
@@ -672,6 +689,7 @@ impl AIDocumentModel {
         title: impl Into<String>,
         initial_content: impl Into<String>,
         file_link_resolution_context: Option<FileLinkResolutionContext>,
+        will_auto_open: bool,
         ctx: &mut ModelContext<Self>,
     ) -> (AIDocumentId, bool) {
         let key = (conversation_id, action_id.clone(), document_index);
@@ -688,6 +706,12 @@ impl AIDocumentModel {
             conversation_id,
             file_link_resolution_context,
             Local::now(),
+            // The caller auto-opens only the first newly created streaming document.
+            if will_auto_open {
+                LayoutTiming::Eager
+            } else {
+                LayoutTiming::Lazy
+            },
             ctx,
         );
         self.streaming_create_documents.insert(key, id);
@@ -951,6 +975,8 @@ impl AIDocumentModel {
                 AIConversationId::new(),
                 None,
                 Local::now(),
+                // Restored plans are often never opened; skip font shaping until first display.
+                LayoutTiming::Lazy,
                 ctx,
             );
             return;
@@ -964,7 +990,9 @@ impl AIDocumentModel {
             return;
         }
 
-        log::info!("Applying persisted SQLite content for document {id} (content differs from conversation restoration)");
+        log::info!(
+            "Applying persisted SQLite content for document {id} (content differs from conversation restoration)"
+        );
         doc.editor.update(ctx, |editor, editor_ctx| {
             editor.reset_with_markdown(persisted_content, editor_ctx);
         });
@@ -1005,6 +1033,7 @@ impl AIDocumentModel {
     fn create_editor_model(
         content: impl Into<String>,
         file_link_resolution_context: Option<FileLinkResolutionContext>,
+        layout_timing: LayoutTiming,
         ctx: &mut ModelContext<Self>,
     ) -> ModelHandle<NotebooksEditorModel> {
         ctx.add_model(|ctx| {
@@ -1014,7 +1043,10 @@ impl AIDocumentModel {
             // Use the same rich text styles as notebooks for consistency
             let styles = rich_text_styles(appearance, font_settings);
 
-            let mut model = NotebooksEditorModel::new_unbound(styles, ctx);
+            let mut model = match layout_timing {
+                LayoutTiming::Eager => NotebooksEditorModel::new_unbound(styles, ctx),
+                LayoutTiming::Lazy => NotebooksEditorModel::new_unbound_lazy(styles, ctx),
+            };
             model.set_default_mermaid_display_mode(MarkdownDisplayMode::Rendered, ctx);
             model.set_file_link_resolution_context(file_link_resolution_context);
 
@@ -1042,9 +1074,11 @@ impl AIDocumentModel {
             .as_ref(ctx)
             .file_link_resolution_context()
             .cloned();
+        // Archived revisions are reachable only through version history, and are rarely opened.
         let editor = Self::create_editor_model(
             doc.editor.as_ref(ctx).markdown_unescaped(ctx),
             file_link_resolution_context,
+            LayoutTiming::Lazy,
             ctx,
         );
 
@@ -1112,6 +1146,8 @@ impl AIDocumentModel {
             conversation_id,
             None,
             created_at,
+            // Conversation restore replays every revision, including ones never opened.
+            LayoutTiming::Lazy,
             ctx,
         );
 
@@ -1175,7 +1211,10 @@ impl AIDocumentModel {
         if let Err(e) = self.save_tx.try_send(AIDocumentSaveRequest {
             document_id: *document_id,
         }) {
-            log::error!("Error enqueueing content save for {}: {}", document_id, e);
+            report_error!(
+                anyhow::Error::new(e).context("Error enqueueing content save"),
+                extra: { "document_id" => %document_id }
+            );
         }
     }
 
@@ -1217,7 +1256,10 @@ impl AIDocumentModel {
             title: doc.title.clone(),
         };
         if let Err(err) = sender.try_send(event) {
-            log::error!("Error persisting AI document content for {id}: {err}");
+            report_error!(
+                anyhow::Error::new(err).context("Error persisting AI document content"),
+                extra: { "id" => %id }
+            );
         }
     }
 
@@ -1264,13 +1306,33 @@ impl AIDocumentModel {
     fn get_plan_owner(ctx: &AppContext) -> Option<Owner> {
         let is_service_account = AuthStateProvider::as_ref(ctx).get().is_service_account();
 
-        if is_service_account {
-            // If the SA doesn't have a team, we'll skip the plan sync in the caller
-            UserWorkspaces::as_ref(ctx)
-                .current_team_uid()
-                .map(|team_uid| Owner::Team { team_uid })
-        } else {
-            UserWorkspaces::as_ref(ctx).personal_drive(ctx)
+        if !is_service_account {
+            return UserWorkspaces::as_ref(ctx).personal_drive(ctx);
+        }
+        match UserWorkspaces::as_ref(ctx).sole_team_uid() {
+            Ok(team_uid) => Some(Owner::Team { team_uid }),
+            // The caller skips plan sync without a team.
+            Err(SoleTeamError::NoTeam) => None,
+            // A service account is bound to exactly one team server-side, so several here means
+            // the client's view of its memberships disagrees with that.
+            Err(error @ SoleTeamError::MoreThanOneTeam { .. }) => {
+                let user_uid = AuthStateProvider::as_ref(ctx)
+                    .get()
+                    .user_id()
+                    .map(|uid| uid.as_string())
+                    .unwrap_or_default();
+                let SoleTeamError::MoreThanOneTeam { team_uids } = &error else {
+                    unreachable!()
+                };
+                let team_uids = team_uids.iter().map(ServerId::to_string).join(", ");
+                report_error!(
+                    anyhow::Error::new(error)
+                        .context("Service account resolved to more than one team"),
+                    extra: { "user_uid" => %user_uid, "team_uids" => %team_uids },
+                    ReportErrorLogMode::OncePerRun
+                );
+                None
+            }
         }
     }
 
@@ -1449,7 +1511,8 @@ impl AIDocumentModel {
             .collect()
     }
 
-    /// Re-insert dirty events that were taken but not successfully sent.
+    /// Re-insert dirty events that were taken but not successfully sent. A plan edited again
+    /// since the events were taken keeps its newer edit.
     pub fn set_dirty_orchestration_events(
         &mut self,
         conversation_id: AIConversationId,
@@ -1458,7 +1521,8 @@ impl AIDocumentModel {
         for event in events {
             let plan_id = event.plan_id.clone();
             self.dirty_orchestration_events
-                .insert((conversation_id, plan_id), event);
+                .entry((conversation_id, plan_id))
+                .or_insert(event);
         }
     }
 

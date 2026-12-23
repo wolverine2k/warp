@@ -1,10 +1,10 @@
 //! Compact free-form text input used by inline AI block actions.
+use warp_core::ui::appearance::Appearance;
 use warpui::presenter::ChildView;
 use warpui::{
     AppContext, Element, Entity, FocusContext, SingletonEntity, View, ViewContext, ViewHandle,
 };
 
-use crate::appearance::Appearance;
 use crate::editor::{
     EditorOptions, EditorView, Event as EditorEvent, PropagateAndNoOpEscapeKey,
     PropagateAndNoOpNavigationKeys, PropagateHorizontalNavigationKeys, TextOptions,
@@ -40,6 +40,7 @@ impl CompactAgentInput {
                 propagate_and_no_op_vertical_navigation_keys:
                     PropagateAndNoOpNavigationKeys::Always,
                 propagate_horizontal_navigation_keys: PropagateHorizontalNavigationKeys::AtBoundary,
+                supports_vim_mode: true,
                 ..Default::default()
             };
             let mut editor = EditorView::new(options, ctx);

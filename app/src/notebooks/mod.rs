@@ -12,23 +12,25 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-pub use cloud_object_models::{CloudNotebook, CloudNotebookModel, NotebookId, SerializedNotebook};
+use cloud_object_client::ObjectClient;
+use cloud_object_models::{CloudNotebook, CloudNotebookModel, NotebookId, SerializedNotebook};
+use cloud_objects::cloud_object::{
+    CloudObjectEventEntrypoint, CloudObjectUpsertParams, CreateCloudObjectResult,
+    CreateObjectRequest, GenericServerObject, ObjectType, Owner, Revision, SerializedModel,
+    UpdateCloudObjectResult,
+};
+use cloud_objects::drive::CloudObjectTypeAndId;
+use cloud_objects::ids::{ServerId, SyncId};
 use serde::{Deserialize, Serialize};
+use warp_core::ui::appearance::Appearance;
 use warpui::AppContext;
 
-use crate::appearance::Appearance;
-use crate::cloud_object::{
-    CloudModelType, CloudObjectEventEntrypoint, CloudObjectUpsertParams, CreateCloudObjectResult,
-    CreateObjectRequest, GenericServerObject, ObjectType, Owner, Revision, UpdateCloudObjectResult,
-};
-use crate::drive::items::notebook::WarpDriveNotebook;
+use crate::cloud_object::CloudModelType;
 use crate::drive::items::WarpDriveItem;
-use crate::drive::CloudObjectTypeAndId;
+use crate::drive::items::notebook::WarpDriveNotebook;
 use crate::persistence::ModelEvent;
 use crate::server::cloud_objects::update_manager::InitiatedBy;
-use crate::server::ids::{ServerId, SyncId};
-use crate::server::server_api::object::ObjectClient;
-use crate::server::sync_queue::{QueueItem, SerializedModel};
+use crate::server::sync_queue::QueueItem;
 
 #[cfg_attr(not(target_family = "wasm"), async_trait)]
 #[cfg_attr(target_family = "wasm", async_trait(?Send))]
@@ -107,7 +109,7 @@ impl CloudModelType for CloudNotebookModel {
             // a snapshot to update at a moment in time.
             model: notebook.model().clone().into(),
             id: notebook.id,
-            revision: revision_ts.or_else(|| notebook.metadata.revision.clone()),
+            revision: revision_ts.or(notebook.metadata.revision),
         }
     }
 

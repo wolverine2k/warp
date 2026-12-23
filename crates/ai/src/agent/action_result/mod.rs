@@ -2,13 +2,15 @@ mod convert;
 
 use std::fmt::Display;
 use std::ops::Range;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
 use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use warp_core::command::ExitCode;
+use warp_multi_agent_api::StoredScreenshotRef;
 use warp_multi_agent_api::apply_file_diffs_result::success::UpdatedFileContent;
+use warp_terminal::event::ObservedExitStatus;
 use warp_terminal::model::BlockId;
 
 use crate::agent::FileLocations;
@@ -83,11 +85,15 @@ pub enum AIAgentActionResultType {
     /// The output of requesting computer use.
     RequestComputerUse(RequestComputerUseResult),
 
+    /// The result of starting a video recording.
+    StartRecording(StartRecordingResult),
+
+    /// The result of stopping a video recording.
+    StopRecording(StopRecordingResult),
+    Narrate(NarrateResult),
+
     /// The result of fetching a conversation's tasks.
     FetchConversation(FetchConversationResult),
-
-    /// The result of starting a child agent.
-    StartAgent(StartAgentResult),
 
     /// The result of sending a message to another agent.
     SendMessageToAgent(SendMessageToAgentResult),
@@ -104,13 +110,23 @@ pub enum AIAgentActionResultType {
     /// Result of the client-side wait_for_events watchdog or inbound
     /// resume.
     WaitForEvents(WaitForEventsResult),
+
+    /// An agent hook denied the action before it ran. Unlike the other variants this is not tied
+    /// to one tool: any action can finish with it. `reason` is shown to the model.
+    DeniedByHook {
+        reason: String,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ReadFilesFailedFile {
+    pub path: String,
+    pub message: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub enum StartAgentVersion {
-    #[default]
-    V1,
-    V2,
+impl Display for ReadFilesFailedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
 }
 
 impl AIAgentActionResultType {
@@ -124,10 +140,16 @@ impl AIAgentActionResultType {
                 RequestCommandOutputResult::Completed { command, .. },
             )
             | AIAgentActionResultType::RequestCommandOutput(
+                RequestCommandOutputResult::ShellRecovered { command, .. },
+            )
+            | AIAgentActionResultType::RequestCommandOutput(
                 RequestCommandOutputResult::LongRunningCommandSnapshot { command, .. },
             )
             | AIAgentActionResultType::ReadShellCommandOutput(
                 ReadShellCommandOutputResult::CommandFinished { command, .. },
+            )
+            | AIAgentActionResultType::ReadShellCommandOutput(
+                ReadShellCommandOutputResult::ShellRecovered { command, .. },
             )
             | AIAgentActionResultType::ReadShellCommandOutput(
                 ReadShellCommandOutputResult::LongRunningCommandSnapshot { command, .. },
@@ -165,18 +187,84 @@ impl Display for AIAgentActionResultType {
             AIAgentActionResultType::UseComputer(result) => result.fmt(f),
             AIAgentActionResultType::InsertReviewComments(result) => result.fmt(f),
             AIAgentActionResultType::RequestComputerUse(result) => result.fmt(f),
+            AIAgentActionResultType::StartRecording(result) => result.fmt(f),
+            AIAgentActionResultType::StopRecording(result) => result.fmt(f),
+            AIAgentActionResultType::Narrate(result) => match result {
+                NarrateResult::Recorded => f.write_str("Narration cue recorded"),
+                NarrateResult::Error(error) => f.write_str(error),
+                NarrateResult::Cancelled => f.write_str("Narration cancelled"),
+            },
             AIAgentActionResultType::FetchConversation(result) => result.fmt(f),
-            AIAgentActionResultType::StartAgent(result) => result.fmt(f),
             AIAgentActionResultType::SendMessageToAgent(result) => result.fmt(f),
             AIAgentActionResultType::TransferShellCommandControlToUser(result) => result.fmt(f),
             AIAgentActionResultType::AskUserQuestion(result) => result.fmt(f),
             AIAgentActionResultType::RunAgents(result) => result.fmt(f),
             AIAgentActionResultType::WaitForEvents(result) => result.fmt(f),
+            AIAgentActionResultType::DeniedByHook { reason } => {
+                write!(f, "Denied by an agent hook: {reason}")
+            }
             AIAgentActionResultType::OpenCodeReview | AIAgentActionResultType::InitProject => {
                 Ok(())
             }
         }
     }
+}
+
+/// Evidence, collected by the client while an agent monitors a long-running
+/// command, that the command is still doing work.
+///
+/// A command that redirects its output to a file, suppresses it entirely, or
+/// computes silently is indistinguishable from a hung one when judged from the
+/// terminal grid alone. Process-tree activity gives the agent something to look
+/// at besides the grid before deciding to cancel.
+///
+/// Best-effort: built only when the sampler actually took a reading, so every
+/// value carried here is a real measurement, including zeros. When nothing was
+/// collected, no `LrcActivity` exists at all — there is no in-band "signals
+/// unavailable" marker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Eq, PartialEq)]
+pub struct LrcActivity {
+    /// Time since the process tree last showed activity — CPU accrual, I/O
+    /// writes, or a change in the set of live processes.
+    ///
+    /// This is derived from a fixed-rate sampler rather than from the interval
+    /// between agent polls, so it stays accurate no matter how far apart the
+    /// agent's reads are.
+    pub since_last_activity: Option<Duration>,
+
+    /// Present whenever the process tree was actually inspected, including when
+    /// every reading in it is zero: an exited tree is a real answer. Optional
+    /// only for restoring conversations recorded by other client versions;
+    /// reports built by this client always populate it.
+    pub process: Option<LrcProcessActivity>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Eq, PartialEq)]
+pub struct LrcProcessActivity {
+    /// CPU time consumed across the command's process tree since the previous
+    /// snapshot.
+    pub cpu_time_delta: Duration,
+
+    /// Coarse aggregate state of the process tree.
+    pub state: LrcProcessState,
+
+    pub live_process_count: u32,
+
+    /// Bytes written by the process tree since the previous snapshot, where the
+    /// OS reports it.
+    pub io_write_bytes_delta: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, Eq, PartialEq)]
+pub enum LrcProcessState {
+    Running,
+    Sleeping,
+    /// Blocked in uninterruptible I/O, which is real progress rather than a hang.
+    DiskWait,
+    Stopped,
+    Zombie,
+    #[default]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -195,12 +283,25 @@ pub enum RequestCommandOutputResult {
         grid_contents: String,
         cursor: String,
         is_alt_screen_active: bool,
+        activity: Option<LrcActivity>,
+    },
+    ShellRecovered {
+        block_id: BlockId,
+        command: String,
+        output: String,
+        status: ObservedExitStatus,
+        restored_working_directory: String,
+        used_fallback_directory: bool,
+        start_ts: Option<DateTime<Local>>,
+        completed_ts: Option<DateTime<Local>>,
     },
     /// A running command canceled via ctrl-c
     /// would have Completed result with exit code 130.
     CancelledBeforeExecution,
     /// The command was denied because it was present on the denylist.
     Denylisted { command: String },
+    /// The requested command was not started because another command owns the terminal.
+    TerminalBusy { command: String, block_id: BlockId },
 }
 
 impl RequestCommandOutputResult {
@@ -208,14 +309,19 @@ impl RequestCommandOutputResult {
         match self {
             Self::Completed { exit_code, .. } => exit_code.was_successful(),
             Self::LongRunningCommandSnapshot { .. } => true,
-            Self::CancelledBeforeExecution | Self::Denylisted { .. } => false,
+            Self::ShellRecovered { .. }
+            | Self::CancelledBeforeExecution
+            | Self::Denylisted { .. }
+            | Self::TerminalBusy { .. } => false,
         }
     }
 
     pub fn failed(&self) -> bool {
         match self {
             Self::Completed { exit_code, .. } => !exit_code.was_successful(),
-            Self::Denylisted { .. } => true,
+            Self::ShellRecovered { .. } | Self::Denylisted { .. } | Self::TerminalBusy { .. } => {
+                true
+            }
             Self::CancelledBeforeExecution | Self::LongRunningCommandSnapshot { .. } => false,
         }
     }
@@ -241,11 +347,23 @@ impl Display for RequestCommandOutputResult {
             RequestCommandOutputResult::LongRunningCommandSnapshot { command, .. } => {
                 write!(f, "Command '{command}' is long-running")
             }
+            RequestCommandOutputResult::ShellRecovered {
+                command, status, ..
+            } => write!(
+                f,
+                "Command '{command}' terminated the persistent cloud shell ({status})"
+            ),
             RequestCommandOutputResult::CancelledBeforeExecution => {
                 write!(f, "Command output cancelled")
             }
             RequestCommandOutputResult::Denylisted { .. } => {
                 write!(f, "Command output was on denylist")
+            }
+            RequestCommandOutputResult::TerminalBusy { block_id, .. } => {
+                write!(
+                    f,
+                    "Command was not started: terminal is busy running command {block_id}"
+                )
             }
         }
     }
@@ -264,6 +382,7 @@ pub enum WriteToLongRunningShellCommandResult {
         cursor: String,
         is_alt_screen_active: bool,
         is_preempted: bool,
+        activity: Option<LrcActivity>,
     },
     CommandFinished {
         block_id: BlockId,
@@ -409,7 +528,10 @@ impl From<&FileContext> for FileLocations {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ReadFilesResult {
-    Success { files: Vec<FileContext> },
+    Success {
+        files: Vec<FileContext>,
+        failed_files: Vec<ReadFilesFailedFile>,
+    },
     Error(String),
     Cancelled,
 }
@@ -417,8 +539,15 @@ pub enum ReadFilesResult {
 impl Display for ReadFilesResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ReadFilesResult::Success { files } => {
-                write!(f, "Read files: {}", files.iter().format(", "))
+            ReadFilesResult::Success {
+                files,
+                failed_files,
+            } => {
+                write!(f, "Read files: {}", files.iter().format(", "))?;
+                if !failed_files.is_empty() {
+                    write!(f, " (failed: {})", failed_files.iter().format(", "))?;
+                }
+                Ok(())
             }
             ReadFilesResult::Error(error) => write!(f, "Read files error: {error}"),
             ReadFilesResult::Cancelled => write!(f, "Read files cancelled"),
@@ -570,6 +699,15 @@ pub enum ReadShellCommandOutputResult {
         cursor: String,
         is_alt_screen_active: bool,
         is_preempted: bool,
+        activity: Option<LrcActivity>,
+    },
+    ShellRecovered {
+        command: String,
+        block_id: BlockId,
+        output: String,
+        status: ObservedExitStatus,
+        start_ts: Option<DateTime<Local>>,
+        completed_ts: Option<DateTime<Local>>,
     },
     Cancelled,
     Error(ShellCommandError),
@@ -589,6 +727,12 @@ impl Display for ReadShellCommandOutputResult {
             }
             ReadShellCommandOutputResult::LongRunningCommandSnapshot { .. } => {
                 write!(f, "Sent snapshot of long-running shell command to agent")
+            }
+            ReadShellCommandOutputResult::ShellRecovered { output, status, .. } => {
+                write!(
+                    f,
+                    "Shell command terminated the persistent shell ({status}):\n{output}"
+                )
             }
             ReadShellCommandOutputResult::Cancelled => {
                 write!(f, "Read shell command output cancelled")
@@ -761,8 +905,10 @@ impl AIAgentActionResultType {
             AIAgentActionResultType::ReadShellCommandOutput(_) => "The shell command output",
             AIAgentActionResultType::UseComputer(_) => "The computer use result",
             AIAgentActionResultType::RequestComputerUse(_) => "The computer use request result",
+            AIAgentActionResultType::StartRecording(_) => "The result of starting a recording",
+            AIAgentActionResultType::Narrate(_) => "Narration cue",
+            AIAgentActionResultType::StopRecording(_) => "The result of stopping a recording",
             AIAgentActionResultType::FetchConversation(_) => "The fetched conversation tasks",
-            AIAgentActionResultType::StartAgent(_) => "The result of starting a child agent",
             AIAgentActionResultType::SendMessageToAgent(_) => "The result of sending a message",
             AIAgentActionResultType::TransferShellCommandControlToUser(_) => {
                 "The result of transferring shell command control to user"
@@ -775,6 +921,9 @@ impl AIAgentActionResultType {
             }
             AIAgentActionResultType::WaitForEvents(_) => {
                 "The local watchdog timed out while waiting for inbound events"
+            }
+            AIAgentActionResultType::DeniedByHook { .. } => {
+                "The reason an agent hook denied the action"
             }
         }
     }
@@ -800,20 +949,26 @@ impl AIAgentActionResultType {
                 ReadShellCommandOutputResult::CommandFinished { .. }
                 | ReadShellCommandOutputResult::LongRunningCommandSnapshot { .. },
             )
-            | Self::UseComputer(UseComputerResult::Success(_))
+            | Self::UseComputer(UseComputerResult::Success { .. })
             | Self::InsertReviewComments(InsertReviewCommentsResult::Success { .. })
             | Self::RequestComputerUse(RequestComputerUseResult::Approved { .. })
+            | Self::StartRecording(StartRecordingResult::Success(_))
+            | Self::Narrate(NarrateResult::Recorded)
+            | Self::StopRecording(
+                StopRecordingResult::Success(_) | StopRecordingResult::Discarded,
+            )
             | Self::OpenCodeReview
             | Self::ReadSkill(ReadSkillResult::Success { .. })
             | Self::FetchConversation(FetchConversationResult::Success { .. })
-            | Self::StartAgent(StartAgentResult::Success { .. })
             | Self::SendMessageToAgent(SendMessageToAgentResult::Success { .. })
             | Self::TransferShellCommandControlToUser(
                 TransferShellCommandControlToUserResult::Snapshot { .. }
                 | TransferShellCommandControlToUserResult::CommandFinished { .. },
             ) => true,
             Self::AskUserQuestion(AskUserQuestionResult::Success { .. }) => true,
-            Self::RunAgents(RunAgentsResult::Launched { .. }) => true,
+            Self::RunAgents(RunAgentsResult::Launched { agents, .. }) => agents
+                .iter()
+                .any(|agent| matches!(agent.kind, RunAgentsAgentOutcomeKind::Launched { .. })),
             Self::WaitForEvents(WaitForEventsResult::Completed) => true,
             _ => false,
         }
@@ -831,22 +986,30 @@ impl AIAgentActionResultType {
             | Self::FileGlobV2(FileGlobV2Result::Error(_))
             | Self::ReadMCPResource(ReadMCPResourceResult::Error(_))
             | Self::CallMCPTool(CallMCPToolResult::Error(_))
+            | Self::ReadSkill(ReadSkillResult::Error(_))
             | Self::ReadDocuments(ReadDocumentsResult::Error(_))
             | Self::EditDocuments(EditDocumentsResult::Error(_))
             | Self::CreateDocuments(CreateDocumentsResult::Error(_))
+            | Self::ReadShellCommandOutput(ReadShellCommandOutputResult::ShellRecovered {
+                ..
+            })
             | Self::UseComputer(UseComputerResult::Error(_))
             | Self::InsertReviewComments(InsertReviewCommentsResult::Error { .. })
             | Self::RequestComputerUse(RequestComputerUseResult::Error(_))
+            | Self::StartRecording(StartRecordingResult::Error(_))
+            | Self::StopRecording(StopRecordingResult::Error(_))
+            | Self::Narrate(NarrateResult::Error(_))
             | Self::FetchConversation(FetchConversationResult::Error(_))
-            | Self::StartAgent(StartAgentResult::Error { .. })
             | Self::SendMessageToAgent(SendMessageToAgentResult::Error(_))
             | Self::AskUserQuestion(AskUserQuestionResult::Error(_))
             | Self::TransferShellCommandControlToUser(
                 TransferShellCommandControlToUserResult::Error(_),
             )
-            | Self::RunAgents(RunAgentsResult::Failure { .. } | RunAgentsResult::Denied { .. }) => {
-                true
-            }
+            | Self::RunAgents(RunAgentsResult::Failure { .. } | RunAgentsResult::Denied { .. })
+            | Self::DeniedByHook { .. } => true,
+            Self::RunAgents(RunAgentsResult::Launched { agents, .. }) => agents
+                .iter()
+                .all(|agent| matches!(agent.kind, RunAgentsAgentOutcomeKind::Failed { .. })),
             _ => false,
         }
     }
@@ -877,6 +1040,9 @@ impl AIAgentActionResultType {
             | Self::UseComputer(UseComputerResult::Cancelled)
             | Self::InsertReviewComments(InsertReviewCommentsResult::Cancelled)
             | Self::RequestComputerUse(RequestComputerUseResult::Cancelled)
+            | Self::StartRecording(StartRecordingResult::Cancelled)
+            | Self::StopRecording(StopRecordingResult::Cancelled)
+            | Self::Narrate(NarrateResult::Cancelled)
             | Self::TransferShellCommandControlToUser(
                 TransferShellCommandControlToUserResult::Cancelled,
             )
@@ -885,7 +1051,6 @@ impl AIAgentActionResultType {
             )
             | Self::ReadSkill(ReadSkillResult::Cancelled)
             | Self::FetchConversation(FetchConversationResult::Cancelled)
-            | Self::StartAgent(StartAgentResult::Cancelled { .. })
             | Self::SendMessageToAgent(SendMessageToAgentResult::Cancelled)
             // SkippedByAutoApprove is intentionally excluded: the agent should continue.
             | Self::AskUserQuestion(AskUserQuestionResult::Cancelled)
@@ -1117,16 +1282,57 @@ impl Display for ReadSkillResult {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum UseComputerResult {
-    /// Computer use succeeded, with one result per requested action.
-    Success(computer_use::ActionResult),
+    /// Computer use succeeded. Mirrors the wire `Success` message.
+    Success {
+        screenshot: Option<ScreenshotSource>,
+        cursor_position: Option<computer_use::Vector2I>,
+        /// The on-screen windows, refreshed after the actions ran, so the caller always has a
+        /// fresh list to target next. Empty on platforms without window enumeration.
+        windows: Vec<computer_use::WindowInfo>,
+        /// Metadata about the captured window, populated only when a window target was
+        /// screenshotted, so window-local coordinates map onto the screenshot image.
+        captured_window: Option<computer_use::CapturedWindow>,
+    },
     Error(String),
     Cancelled,
+}
+
+/// Where a computer-use screenshot's bytes live, mirroring the wire's
+/// `RawImage.source` oneof.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScreenshotSource {
+    /// The bytes are inline on the client.
+    Inline(computer_use::Screenshot),
+    /// The bytes live in Warp-managed object storage and must be fetched via a
+    /// signed URL.
+    Stored {
+        stored_ref: StoredScreenshotRef,
+        /// MIME type of the stored image (e.g. "image/png").
+        mime_type: String,
+        /// The width of the stored image, in pixels.
+        width: i32,
+        /// The height of the stored image, in pixels.
+        height: i32,
+    },
+}
+
+impl UseComputerResult {
+    /// Builds a success result from a locally captured action result, whose
+    /// screenshot bytes (if any) are inline.
+    pub fn success(result: computer_use::ActionResult) -> Self {
+        Self::Success {
+            screenshot: result.screenshot.map(ScreenshotSource::Inline),
+            cursor_position: result.cursor_position,
+            windows: result.windows,
+            captured_window: result.captured_window,
+        }
+    }
 }
 
 impl Display for UseComputerResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UseComputerResult::Success(_) => write!(f, "Use computer completed"),
+            UseComputerResult::Success { .. } => write!(f, "Use computer completed"),
             UseComputerResult::Error(error) => write!(f, "Use computer error: {error}"),
             UseComputerResult::Cancelled => write!(f, "Use computer cancelled"),
         }
@@ -1172,6 +1378,8 @@ pub enum RequestComputerUseResult {
     Approved {
         screenshot: computer_use::Screenshot,
         platform: computer_use::Platform,
+        /// The on-screen windows the agent may target.
+        windows: Vec<computer_use::WindowInfo>,
     },
     /// Request errored.
     Error(String),
@@ -1197,6 +1405,83 @@ impl Display for RequestComputerUseResult {
     }
 }
 
+/// The result of a `StartRecording` tool call. Carries the resolved capture
+/// dimensions; frame rate and limits are server-owned and not echoed back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartRecordingResult {
+    Success(RecordingStarted),
+    Error(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingStarted {
+    pub recording_id: String,
+    pub started_at: SystemTime,
+    pub width_px: i32,
+    pub height_px: i32,
+}
+
+impl Display for StartRecordingResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartRecordingResult::Success(started) => write!(
+                f,
+                "Recording started ({}x{})",
+                started.width_px, started.height_px
+            ),
+            StartRecordingResult::Error(error) => write!(f, "Start recording error: {error}"),
+            StartRecordingResult::Cancelled => write!(f, "Start recording cancelled"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NarrateResult {
+    Recorded,
+    Error(String),
+    Cancelled,
+}
+
+/// The result of a `StopRecording` tool call. Carries the published artifact
+/// reference and video metadata; never the file path or bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopRecordingResult {
+    Success(RecordingStopped),
+    Error(String),
+    Cancelled,
+    /// The agent opted not to persist the recording (`should_persist=false`), so
+    /// it was discarded without uploading. Distinct from `Cancelled` so the
+    /// agent's turn continues.
+    Discarded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingStopped {
+    pub artifact_uid: String,
+    pub duration: Duration,
+    pub width_px: i32,
+    pub height_px: i32,
+    pub size_bytes: i64,
+    pub completion_status: computer_use::RecordingCompletionStatus,
+    pub termination_reason: String,
+}
+
+impl Display for StopRecordingResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StopRecordingResult::Success(stopped) => write!(
+                f,
+                "Recording stopped (artifact {}, {} bytes)",
+                stopped.artifact_uid, stopped.size_bytes
+            ),
+            StopRecordingResult::Error(error) => write!(f, "Stop recording error: {error}"),
+            StopRecordingResult::Cancelled => write!(f, "Stop recording cancelled"),
+            StopRecordingResult::Discarded => write!(f, "Recording discarded"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchConversationResult {
     Success { directory_path: String },
@@ -1214,50 +1499,6 @@ impl Display for FetchConversationResult {
                 write!(f, "Fetch conversation error: {error}")
             }
             FetchConversationResult::Cancelled => write!(f, "Fetch conversation cancelled"),
-        }
-    }
-}
-
-// TODO(QUALITY-788): Delete legacy start_agent/start_agent_v2 result support once
-// old preview orchestration history no longer needs parse/display/result compatibility.
-// Linear issue: QUALITY-788.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum StartAgentResult {
-    Success {
-        agent_id: String,
-        #[serde(default)]
-        version: StartAgentVersion,
-    },
-    Error {
-        error: String,
-        #[serde(default)]
-        version: StartAgentVersion,
-    },
-    Cancelled {
-        #[serde(default)]
-        version: StartAgentVersion,
-    },
-}
-
-impl StartAgentResult {
-    /// Returns which start-agent tool schema version produced this result.
-    pub fn version(&self) -> StartAgentVersion {
-        match self {
-            StartAgentResult::Success { version, .. }
-            | StartAgentResult::Error { version, .. }
-            | StartAgentResult::Cancelled { version } => *version,
-        }
-    }
-}
-
-impl Display for StartAgentResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StartAgentResult::Success { agent_id, .. } => {
-                write!(f, "Started agent with id {agent_id}")
-            }
-            StartAgentResult::Error { error, .. } => write!(f, "Start agent error: {error}"),
-            StartAgentResult::Cancelled { .. } => write!(f, "Start agent cancelled"),
         }
     }
 }
@@ -1298,6 +1539,9 @@ pub enum RunAgentsLaunchedExecutionMode {
         environment_id: String,
         worker_host: String,
         computer_use_enabled: bool,
+        /// Resolved runner UID the batch committed to; empty when none.
+        #[serde(default)]
+        runner_id: String,
     },
 }
 
@@ -1308,6 +1552,11 @@ pub enum RunAgentsLaunchedExecutionMode {
 pub struct RunAgentsAgentOutcome {
     pub name: String,
     pub kind: RunAgentsAgentOutcomeKind,
+    /// The model that was actually used for this child agent. Set from the
+    /// per-agent `model_id` override when present; otherwise from the
+    /// batch-level resolved model. Empty when the server did not populate it.
+    #[serde(default)]
+    pub resolved_model_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1366,6 +1615,7 @@ pub enum TransferShellCommandControlToUserResult {
         cursor: String,
         is_alt_screen_active: bool,
         is_preempted: bool,
+        activity: Option<LrcActivity>,
     },
     CommandFinished {
         block_id: BlockId,

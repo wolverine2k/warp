@@ -4,18 +4,19 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use anyhow::Result;
-use futures::stream::{AbortHandle, Abortable};
 use futures::FutureExt;
 use thiserror::Error;
+use warp_errors::report_error;
 
 use crate::accessibility::AccessibilityContent;
+use crate::r#async::{SpawnableOutput, SpawnedFutureHandle, SpawnedLocalStream, Timer, executor};
+use crate::core::spawn::{SpawnCallbacks, downcast_entity, downcast_output, erase_output};
 use crate::core::{Observation, Subscription, SubscriptionKey, TaskCallback};
-use crate::r#async::{executor, SpawnableOutput, SpawnedFutureHandle, SpawnedLocalStream, Timer};
 use crate::windowing::WindowManager;
 use crate::{
     AppContext, Effect, Entity, EntityId, GetSingletonModelHandle, ModelAsRef, ModelHandle,
     ReadModel, ReadView, RequestState, RetryOption, UpdateModel, UpdateView, View, ViewAsRef,
-    ViewContext, ViewHandle, WeakModelHandle,
+    ViewContext, ViewHandle, ViewUpdateError, WeakModelHandle,
 };
 
 /// Error returned when a model has been dropped, and so references to it are invalid.
@@ -104,26 +105,26 @@ impl<'a, T: Entity> ModelContext<'a, T> {
         let target_entity = handle.id();
 
         // If we're currently emitting events for this entity, defer the unsubscribe.
-        if let Some(ref mut pending) = self.app.pending_unsubscribes {
-            if pending.entity_id == target_entity {
-                pending.keys.insert(SubscriptionKey::Model(self.model_id));
+        if let Some(ref mut pending) = self.app.pending_unsubscribes
+            && pending.entity_id == target_entity
+        {
+            pending.keys.insert(SubscriptionKey::Model(self.model_id));
 
-                // Remove subscriptions created earlier in this emission so subscribe-then-unsubscribe ordering is preserved.
-                if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                    self.app.subscriptions.entry(target_entity)
-                {
-                    entry.get_mut().retain(|subscription| match subscription {
-                        Subscription::FromView { .. } | Subscription::FromApp { .. } => true,
-                        Subscription::FromModel { model_id, .. } => *model_id != self.model_id,
-                    });
+            // Remove subscriptions created earlier in this emission so subscribe-then-unsubscribe ordering is preserved.
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.app.subscriptions.entry(target_entity)
+            {
+                entry.get_mut().retain(|subscription| match subscription {
+                    Subscription::FromView { .. } | Subscription::FromApp { .. } => true,
+                    Subscription::FromModel { model_id, .. } => *model_id != self.model_id,
+                });
 
-                    if entry.get().is_empty() {
-                        entry.remove();
-                    }
+                if entry.get().is_empty() {
+                    entry.remove();
                 }
-
-                return;
             }
+
+            return;
         }
 
         // Otherwise process immediately.
@@ -169,26 +170,26 @@ impl<'a, T: Entity> ModelContext<'a, T> {
         let target_entity = handle.id();
 
         // If we're currently emitting events for this entity, defer the unsubscribe.
-        if let Some(ref mut pending) = self.app.pending_unsubscribes {
-            if pending.entity_id == target_entity {
-                pending.keys.insert(SubscriptionKey::Model(self.model_id));
+        if let Some(ref mut pending) = self.app.pending_unsubscribes
+            && pending.entity_id == target_entity
+        {
+            pending.keys.insert(SubscriptionKey::Model(self.model_id));
 
-                // Remove subscriptions created earlier in this emission so subscribe-then-unsubscribe ordering is preserved.
-                if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                    self.app.subscriptions.entry(target_entity)
-                {
-                    entry.get_mut().retain(|subscription| match subscription {
-                        Subscription::FromView { .. } | Subscription::FromApp { .. } => true,
-                        Subscription::FromModel { model_id, .. } => *model_id != self.model_id,
-                    });
+            // Remove subscriptions created earlier in this emission so subscribe-then-unsubscribe ordering is preserved.
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.app.subscriptions.entry(target_entity)
+            {
+                entry.get_mut().retain(|subscription| match subscription {
+                    Subscription::FromView { .. } | Subscription::FromApp { .. } => true,
+                    Subscription::FromModel { model_id, .. } => *model_id != self.model_id,
+                });
 
-                    if entry.get().is_empty() {
-                        entry.remove();
-                    }
+                if entry.get().is_empty() {
+                    entry.remove();
                 }
-
-                return;
             }
+
+            return;
         }
 
         // Otherwise process immediately.
@@ -248,10 +249,10 @@ impl<'a, T: Entity> ModelContext<'a, T> {
     pub fn notify(&mut self) {
         // If the last effect is a model notification for this model,
         // don't add another one.
-        if let Some(Effect::ModelNotification { model_id }) = self.app.pending_effects.back() {
-            if *model_id == self.model_id {
-                return;
-            }
+        if let Some(Effect::ModelNotification { model_id }) = self.app.pending_effects.back()
+            && *model_id == self.model_id
+        {
+            return;
         }
 
         self.app
@@ -271,11 +272,12 @@ impl<'a, T: Entity> ModelContext<'a, T> {
     }
 
     // Only public in crate::core so it can be used by ui/src/core/mod_test.rs.
+    #[cfg(test)]
     pub(in crate::core) fn spawn_local<S, F, U>(
         &mut self,
         future: S,
         callback: F,
-    ) -> impl Future<Output = ()>
+    ) -> impl Future<Output = ()> + use<S, F, U, T>
     where
         S: 'static + Future,
         F: 'static + FnOnce(&mut T, S::Output, &mut ModelContext<T>) -> U,
@@ -300,7 +302,7 @@ impl<'a, T: Entity> ModelContext<'a, T> {
 
         async move {
             if rx.await.is_err() {
-                log::error!("sender unexpectedly dropped before receiver");
+                report_error!("sender unexpectedly dropped before receiver");
             }
         }
     }
@@ -397,12 +399,19 @@ impl<'a, T: Entity> ModelContext<'a, T> {
         F: 'static + FnOnce(&mut T, S::Output, &mut ModelContext<T>) -> U,
         U: 'static,
     {
-        self.spawn_abortable::<S, _, _>(
-            future,
-            |view, output, ctx| {
-                callback(view, output, ctx);
+        self.app.spawn_abortable_erased(
+            erase_output::<S::Output>(Box::pin(future)),
+            SpawnCallbacks::Model {
+                model_id: self.model_id,
+                on_resolve: Box::new(move |model, output, app, model_id| {
+                    callback(
+                        downcast_entity(model),
+                        downcast_output(output),
+                        &mut ModelContext::new(app, model_id),
+                    );
+                }),
+                on_abort: Box::new(|_, _, _| {}),
             },
-            |_, _| {},
         )
     }
 
@@ -436,41 +445,25 @@ impl<'a, T: Entity> ModelContext<'a, T> {
         F: 'static + FnOnce(&mut T, S::Output, &mut ModelContext<T>),
         A: 'static + FnOnce(&mut T, &mut ModelContext<T>),
     {
-        let (tx, rx) = futures::channel::oneshot::channel();
-
-        let (abort_handle, abort_registration) = AbortHandle::new_pair();
-        self.app
-            .background_executor()
-            .spawn_boxed(Box::pin(async move {
-                let abortable = Abortable::new(future, abort_registration);
-                let result = abortable.await;
-                if tx.send(result).is_err() {
-                    log::error!("Error sending background task result to main thread",);
-                }
-            }))
-            .detach();
-
-        let future = self.spawn_local(rx, |model, rx_result, ctx| {
-            let output = match rx_result {
-                Ok(output) => output,
-                Err(_) => {
-                    log::error!("sender unexpectedly dropped before receiver");
-                    on_abort(model, ctx);
-                    return;
-                }
-            };
-
-            // Call the appropriate callback based on the output of resolving the future. If the
-            // future returned `Ok`, the future was not aborted so we can call `on_resolve`. If
-            // the future returned `Err`--the future was aborted.
-            match output {
-                Ok(output) => on_resolve(model, output, ctx),
-                Err(_) => on_abort(model, ctx),
-            }
-        });
-
-        let future_id = self.app.register_spawned_future(future.boxed());
-        SpawnedFutureHandle::new(abort_handle, future_id)
+        self.app.spawn_abortable_erased(
+            erase_output::<S::Output>(Box::pin(future)),
+            SpawnCallbacks::Model {
+                model_id: self.model_id,
+                on_resolve: Box::new(move |model, output, app, model_id| {
+                    on_resolve(
+                        downcast_entity(model),
+                        downcast_output(output),
+                        &mut ModelContext::new(app, model_id),
+                    );
+                }),
+                on_abort: Box::new(move |model, app, model_id| {
+                    on_abort(
+                        downcast_entity(model),
+                        &mut ModelContext::new(app, model_id),
+                    );
+                }),
+            },
+        )
     }
 
     /// Creates a handle which background tasks can use to spawn work for this model. Spawned tasks
@@ -541,7 +534,7 @@ impl<'a, T: Entity> ModelContext<'a, T> {
         SpawnedLocalStream::new(
             async move {
                 if rx.await.is_err() {
-                    log::error!("sender unexpectedly dropped before receiver");
+                    report_error!("sender unexpectedly dropped before receiver");
                 }
             }
             .boxed_local(),
@@ -590,6 +583,18 @@ impl<M> UpdateView for ModelContext<'_, M> {
         F: FnOnce(&mut T, &mut ViewContext<T>) -> S,
     {
         self.app.update_view(handle, update)
+    }
+
+    fn try_update_view<T, F, S>(
+        &mut self,
+        handle: &ViewHandle<T>,
+        update: F,
+    ) -> Result<S, ViewUpdateError>
+    where
+        T: Entity,
+        F: FnOnce(&mut T, &mut ViewContext<T>) -> S,
+    {
+        self.app.try_update_view(handle, update)
     }
 }
 

@@ -7,35 +7,33 @@ use itertools::Itertools;
 use num_traits::Float as _;
 use parking_lot::Mutex;
 use pathfinder_color::ColorU;
+use regex_dfas::RegexDFAs;
 use vec1::Vec1;
 use warp_core::semantic_selection::SemanticSelection;
-use warp_terminal::model::{KeyboardModes, KeyboardModesApplyBehavior};
-use warpui::text::SelectionType;
-use warpui::units::Lines;
-
-use super::find::RegexDFAs;
-use super::grid::RespectDisplayedOutput;
-use super::image_map::StoredImageMetadata;
-use super::index::Direction;
-use super::kitty::{KittyAction, KittyResponse};
-use super::secrets::RespectObfuscatedSecrets;
-use super::selection::{ExpandedSelectionRange, ScrollDelta};
-use crate::terminal::event::Event as TerminalEvent;
-use crate::terminal::event_listener::ChannelEventListener;
-use crate::terminal::grid_renderer::ColorSampler;
-use crate::terminal::model::ansi;
-use crate::terminal::model::ansi::{
+use warp_errors::report_error;
+use warp_terminal::event_listener::ChannelEventListener;
+use warp_terminal::model::ansi::{
     Attr, CharsetIndex, ClearMode, CommandFinishedValue, CursorShape, CursorStyle, LineClearMode,
     Mode, PrecmdValue, PreexecValue, StandardCharset, TabulationClearMode,
 };
-use crate::terminal::model::grid::grid_handler::{
+use warp_terminal::model::grid::grid_handler::{
     FragmentBoundary, GridHandler, Link, PerformResetGridChecks, PossiblePath, TermMode,
 };
-use crate::terminal::model::grid::{Dimensions, GridStorage};
-use crate::terminal::model::index::{Point, Side, VisibleRow};
-use crate::terminal::model::iterm_image::ITermImage;
-use crate::terminal::model::secrets::ObfuscateSecrets;
-use crate::terminal::model::selection::{Selection, SelectionRange};
+use warp_terminal::model::grid::{Dimensions, GridStorage, RespectDisplayedOutput};
+use warp_terminal::model::image_map::StoredImageMetadata;
+use warp_terminal::model::index::{Direction, Point, Side, VisibleRow};
+use warp_terminal::model::iterm_image::ITermImage;
+use warp_terminal::model::kitty::{KittyAction, KittyResponse};
+use warp_terminal::model::secrets::{ObfuscateSecrets, RespectObfuscatedSecrets};
+use warp_terminal::model::selection::{
+    ExpandedSelectionRange, ScrollDelta, Selection, SelectionRange,
+};
+use warp_terminal::model::{KeyboardModes, KeyboardModesApplyBehavior, ansi};
+use warpui::text::SelectionType;
+use warpui::units::Lines;
+
+use crate::terminal::event::Event as TerminalEvent;
+use crate::terminal::grid_renderer::ColorSampler;
 use crate::terminal::{SizeInfo, SizeUpdate};
 
 pub struct AltScreen {
@@ -238,13 +236,13 @@ impl AltScreen {
     fn set_selection(&mut self, value: Selection) {
         self.selection = Some(value);
         self.event_proxy
-            .send_terminal_event(TerminalEvent::TextSelectionChanged);
+            .send_app_event(TerminalEvent::TextSelectionChanged);
     }
 
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.event_proxy
-            .send_terminal_event(TerminalEvent::TextSelectionChanged);
+            .send_app_event(TerminalEvent::TextSelectionChanged);
     }
 
     pub fn selection_to_string(&self, semantic_selection: &SemanticSelection) -> Option<String> {
@@ -277,7 +275,10 @@ impl AltScreen {
         })
     }
 
-    pub fn possible_file_paths_at_point(&self, point: Point) -> impl Iterator<Item = PossiblePath> {
+    pub fn possible_file_paths_at_point(
+        &self,
+        point: Point,
+    ) -> impl Iterator<Item = PossiblePath> + use<> {
         self.grid_handler
             .possible_file_paths_at_point(point)
             .into_iter()
@@ -285,6 +286,14 @@ impl AltScreen {
 
     pub fn url_at_point(&self, point: &Point) -> Option<Link> {
         self.grid_handler.url_at_point(*point)
+    }
+
+    /// OSC 8 hyperlink span at `point`, paired with its URI (owned, cloned
+    /// out of the alt-screen's per-screen `HyperlinkRegistry`).
+    pub fn hyperlink_at_point(&self, point: &Point) -> Option<(Link, String)> {
+        let link = self.grid_handler.hyperlink_at_point(*point)?;
+        let uri = self.grid_handler.hyperlink_uri_at_point(*point)?.to_owned();
+        Some((link, uri))
     }
 
     pub fn fragment_boundary_at_point(&self, point: &Point) -> FragmentBoundary {
@@ -348,7 +357,7 @@ impl AltScreen {
         });
     }
 
-    fn ansi_handler(&mut self) -> &mut impl ansi::Handler {
+    fn ansi_handler(&mut self) -> &mut (impl ansi::Handler + use<>) {
         self.grid_handler.ansi_handler()
     }
 
@@ -371,7 +380,9 @@ impl AltScreen {
 
 impl ansi::Handler for AltScreen {
     fn set_title(&mut self, _: Option<String>) {
-        log::error!("Handler method AltScreen::set_title should never be called. This should be handled by TerminalModel.");
+        report_error!(
+            "Handler method AltScreen::set_title should never be called. This should be handled by TerminalModel."
+        );
     }
 
     fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
@@ -384,6 +395,10 @@ impl ansi::Handler for AltScreen {
 
     fn input(&mut self, c: char) {
         self.ansi_handler().input(c);
+    }
+
+    fn set_hyperlink(&mut self, hyperlink: Option<warp_terminal::model::ansi::Hyperlink>) {
+        self.ansi_handler().set_hyperlink(hyperlink);
     }
 
     fn goto(&mut self, row: VisibleRow, col: usize) {
@@ -606,11 +621,15 @@ impl ansi::Handler for AltScreen {
     }
 
     fn push_title(&mut self) {
-        log::error!("Handler method AltScreen::push_title should never be called. This should be handled by TerminalModel.");
+        report_error!(
+            "Handler method AltScreen::push_title should never be called. This should be handled by TerminalModel."
+        );
     }
 
     fn pop_title(&mut self) {
-        log::error!("Handler method AltScreen::pop_title should never be called. This should be handled by TerminalModel.");
+        report_error!(
+            "Handler method AltScreen::pop_title should never be called. This should be handled by TerminalModel."
+        );
     }
 
     fn text_area_size_pixels<W: io::Write>(&mut self, writer: &mut W) {
@@ -623,7 +642,7 @@ impl ansi::Handler for AltScreen {
 
     fn command_finished(&mut self, _: CommandFinishedValue) {}
 
-    fn precmd(&mut self, _: PrecmdValue) {}
+    fn precmd_with_completion_metadata(&mut self, _: PrecmdValue) {}
 
     fn preexec(&mut self, _: PreexecValue) {}
 

@@ -1,14 +1,16 @@
-use ai::agent::action_result::FetchConversationResult;
-use futures::future::BoxFuture;
+use ai::agent::action::AIAgentActionType;
+use ai::agent::action_result::{AIAgentActionResultType, FetchConversationResult};
 use futures::FutureExt;
+use futures::future::BoxFuture;
+use warp_errors::report_error;
 use warpui::{Entity, ModelContext, SingletonEntity};
 
 use super::{ActionExecution, AnyActionExecution, ExecuteActionInput, PreprocessActionInput};
+use crate::BlocklistAIHistoryModel;
 use crate::ai::agent::api::ServerConversationToken;
 use crate::ai::agent::conversation::AIConversation;
-use crate::ai::agent::{conversation_yaml, AIAgentActionResultType, AIAgentActionType};
+use crate::ai::agent::conversation_yaml;
 use crate::ai::blocklist::history_model::CloudConversationData;
-use crate::BlocklistAIHistoryModel;
 
 pub struct FetchConversationExecutor;
 
@@ -29,7 +31,7 @@ impl FetchConversationExecutor {
         &mut self,
         input: ExecuteActionInput,
         ctx: &mut ModelContext<Self>,
-    ) -> impl Into<AnyActionExecution> {
+    ) -> impl Into<AnyActionExecution> + use<> {
         let ExecuteActionInput { action, .. } = input;
         let AIAgentActionType::FetchConversation { conversation_id } = &action.action else {
             return ActionExecution::<Option<CloudConversationData>>::InvalidAction;
@@ -95,7 +97,9 @@ fn materialize_conversation(
             })
         }
         Err(e) => {
-            log::error!("FetchConversation: failed to materialize YAML: {e}");
+            report_error!(
+                anyhow::anyhow!("{e}").context("FetchConversation: failed to materialize YAML")
+            );
             AIAgentActionResultType::FetchConversation(FetchConversationResult::Error(format!(
                 "Failed to materialize conversation: {e}"
             )))

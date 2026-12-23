@@ -1,8 +1,8 @@
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::App;
 
 use super::*;
 use crate::auth::auth_manager::AuthManager;
-use crate::auth::AuthStateProvider;
 use crate::server::server_api::ServerApiProvider;
 use crate::server::telemetry::context_provider::AppTelemetryContextProvider;
 

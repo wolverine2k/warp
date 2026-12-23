@@ -2,10 +2,15 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use ai::api_keys::{ApiKeyManager, ApiKeyManagerEvent};
+use ai::llm_id::LLMId;
 use pathfinder_color::ColorU;
 use warp_core::ui::appearance::Appearance;
-use warp_core::ui::theme::color::internal_colors;
+use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::Fill;
+use warp_core::ui::theme::color::internal_colors;
+use warp_features::FeatureFlag;
+use warp_search_core::data_source::{Query, QueryFilter};
+use warp_search_core::mixer::{SearchMixer, SearchMixerEvent};
 use warpui::elements::{ChildView, MainAxisSize};
 use warpui::{
     AppContext, Element, Entity, EntityId, ModelHandle, SingletonEntity as _, View, ViewContext,
@@ -15,10 +20,7 @@ use warpui::{
 use crate::ai::blocklist::agent_view::AgentViewController;
 use crate::ai::blocklist::block::cli_controller::{CLISubagentController, CLISubagentEvent};
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
-use crate::ai::llms::{LLMId, LLMPreferences, LLMPreferencesEvent};
-use crate::features::FeatureFlag;
-use crate::search::data_source::{Query, QueryFilter};
-use crate::search::mixer::{SearchMixer, SearchMixerEvent};
+use crate::ai::llms::{LLMPreferences, LLMPreferencesEvent};
 use crate::settings_view::SettingsSection;
 use crate::terminal::input::buffer_model::InputBufferModel;
 use crate::terminal::input::inline_menu::{
@@ -30,10 +32,10 @@ use crate::terminal::input::suggestions_mode_model::{
     InputSuggestionsModeEvent, InputSuggestionsModeModel,
 };
 use crate::terminal::view::ambient_agent::AmbientAgentViewModel;
-use crate::ui_components::icons::Icon;
 use crate::view_components::action_button::{ActionButton, ActionButtonTheme, ButtonSize};
 use crate::view_components::alert::{Alert, AlertConfig};
 use crate::workspace::WorkspaceAction;
+use crate::workspaces::user_workspaces::{ResolvedTeamScope, UserWorkspaces};
 
 struct ManageDefaultsTheme;
 
@@ -111,6 +113,10 @@ pub struct InlineModelSelectorView {
     /// prompt is stashed in the suggestions-mode buffer snapshot and restored
     /// when the selector closes.
     prompt_parked_for_search: bool,
+    /// Retained so a lazily-created ambient view model can be attached after construction on the
+    /// shared-session viewer path (see `set_ambient_agent_view_model`). It also lives inside the
+    /// search mixer; this handle points at the same model.
+    model_selector_data_source: ModelHandle<ModelSelectorDataSource>,
 }
 
 impl InlineModelSelectorView {
@@ -125,8 +131,11 @@ impl InlineModelSelectorView {
         positioner: &ModelHandle<InlineMenuPositioner>,
         ctx: &mut ViewContext<Self>,
     ) -> Self {
-        let data_source = ctx.add_model(|_| {
-            ModelSelectorDataSource::new(terminal_view_id, ambient_agent_view_model)
+        let team_context = UserWorkspaces::team_context_resolver(ctx.handle());
+        let data_source = ctx.add_model(move |_| {
+            // Built without the ambient model; the setter (called below for construction and by
+            // the lazy shared-session viewer path) is the single point that attaches it.
+            ModelSelectorDataSource::new(terminal_view_id, team_context, None)
         });
 
         let tab_configs = TAB_CONFIGS.clone();
@@ -333,7 +342,8 @@ impl InlineModelSelectorView {
             | CLISubagentEvent::UpdatedControl { .. } => {
                 me.menu_view.update(ctx, |_, ctx| ctx.notify());
             }
-            CLISubagentEvent::UpdatedLastSnapshot
+            CLISubagentEvent::UpdatedInstruction { .. }
+            | CLISubagentEvent::UpdatedLastSnapshot
             | CLISubagentEvent::ToggledHideResponses
             | CLISubagentEvent::ControlHandedBackAfterTransfer => {}
         });
@@ -345,10 +355,9 @@ impl InlineModelSelectorView {
                     terminal_surface_id: event_terminal_surface_id,
                     ..
                 } = event
+                    && *event_terminal_surface_id == terminal_view_id
                 {
-                    if *event_terminal_surface_id == terminal_view_id {
-                        me.menu_view.update(ctx, |_, ctx| ctx.notify());
-                    }
+                    me.menu_view.update(ctx, |_, ctx| ctx.notify());
                 }
             },
         );
@@ -373,14 +382,12 @@ impl InlineModelSelectorView {
                         menu.select_first_where(|item| item.id == id, ctx)
                     })
                 });
-                if !found_by_id {
-                    if let Some(idx) = selection.index {
-                        let count = me.menu_view.as_ref(ctx).result_count();
-                        if count > 0 {
-                            me.menu_view.update(ctx, |menu, ctx| {
-                                menu.select_idx(idx.min(count - 1), ctx);
-                            });
-                        }
+                if !found_by_id && let Some(idx) = selection.index {
+                    let count = me.menu_view.as_ref(ctx).result_count();
+                    if count > 0 {
+                        me.menu_view.update(ctx, |menu, ctx| {
+                            menu.select_idx(idx.min(count - 1), ctx);
+                        });
                     }
                 }
                 return;
@@ -400,7 +407,7 @@ impl InlineModelSelectorView {
             });
         });
 
-        Self {
+        let mut me = Self {
             menu_view,
             mixer,
             suggestions_mode_model,
@@ -409,7 +416,28 @@ impl InlineModelSelectorView {
             selection_before_tab_switch: None,
             filter_results_by_input: true,
             prompt_parked_for_search: false,
+            model_selector_data_source: data_source,
+        };
+        // Route ambient wiring through the setter so construction and the lazy shared-session
+        // viewer path share one implementation.
+        if let Some(ambient_agent_view_model) = ambient_agent_view_model {
+            me.set_ambient_agent_view_model(ambient_agent_view_model, ctx);
         }
+        me
+    }
+
+    /// Attaches a lazily-created ambient agent view model to the picker's data source so a
+    /// shared-session viewer's follow-up lists the correct (cloud-pane) model set. Used when a
+    /// raw-link viewer only learns the run is ambient at `SessionJoined`. Idempotent.
+    pub fn set_ambient_agent_view_model(
+        &mut self,
+        ambient_agent_view_model: ModelHandle<AmbientAgentViewModel>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.model_selector_data_source
+            .update(ctx, |data_source, ctx| {
+                data_source.set_ambient_agent_view_model(ambient_agent_view_model, ctx);
+            });
     }
 
     fn menu_model<'a>(
@@ -426,14 +454,16 @@ impl InlineModelSelectorView {
     }
 
     fn active_model_id_for_current_tab(&self, ctx: &ViewContext<Self>) -> LLMId {
+        let scope =
+            ResolvedTeamScope::from_scope(&UserWorkspaces::as_ref(ctx).team_context_for_view(ctx));
         let llm_preferences = LLMPreferences::as_ref(ctx);
         match self.active_tab(ctx) {
             InlineModelSelectorTab::BaseAgent => llm_preferences
-                .get_active_base_model(ctx, Some(self.terminal_view_id))
+                .get_active_base_model(&scope, ctx, Some(self.terminal_view_id))
                 .id
                 .clone(),
             InlineModelSelectorTab::FullTerminalUse => llm_preferences
-                .get_active_cli_agent_model(ctx, Some(self.terminal_view_id))
+                .get_active_cli_agent_model(&scope, ctx, Some(self.terminal_view_id))
                 .id
                 .clone(),
         }

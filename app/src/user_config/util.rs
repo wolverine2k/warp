@@ -5,17 +5,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cloud_object_models::Workflow;
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
 use walkdir::{DirEntry, WalkDir};
+use warp_core::ui::theme::WarpTheme;
 
 use crate::ai::custom_model_routers::{
-    parse_model_config_yaml, CustomModelRouter, ModelConfigError,
+    CustomModelRouter, ModelConfigError, parse_model_config_yaml,
 };
 use crate::launch_configs::launch_config::LaunchConfig;
 use crate::tab_configs::{TabConfig, TabConfigError};
-use crate::themes::theme::{ThemeKind, WarpTheme, WarpThemeConfig};
-use crate::workflows::workflow::Workflow;
+use crate::themes::theme::{ThemeKind, WarpThemeConfig};
 
 const CONFIG_FILE_SUFFIXES: &[&str] = &[".yaml", ".yml"];
 const TOML_CONFIG_FILE_SUFFIX: &str = ".toml";
@@ -57,14 +58,14 @@ where
     F: Fn(String, T) -> G,
     T: DeserializeOwned,
 {
-    if let Some(file_name) = get_file_name(item) {
-        if is_config_file(&file_name) {
-            let parsed = from_yaml::<T>(item.path().into());
-            match parsed {
-                Ok(parsed) => return Some(post_deserialize_fn(file_name, parsed)),
-                Err(e) => {
-                    log::warn!("Failed to parse config file at {file_name:?} with error: {e:?}")
-                }
+    if let Some(file_name) = get_file_name(item)
+        && is_config_file(&file_name)
+    {
+        let parsed = from_yaml::<T>(item.path().into());
+        match parsed {
+            Ok(parsed) => return Some(post_deserialize_fn(file_name, parsed)),
+            Err(e) => {
+                log::warn!("Failed to parse config file at {file_name:?} with error: {e:?}")
             }
         }
     }
@@ -90,21 +91,21 @@ where
     F: Fn(String, T) -> G,
     T: DeserializeOwned,
 {
-    if let Some(file_name) = get_file_name(item) {
-        if is_config_file(&file_name) {
-            let parsed = from_multi_doc_yaml::<T>(item.path().into());
-            match parsed {
-                Ok(parsed) => {
-                    return Some(
-                        parsed
-                            .into_iter()
-                            .map(|val| post_deserialize_fn(file_name.clone(), val))
-                            .collect_vec(),
-                    );
-                }
-                Err(e) => {
-                    log::warn!("Failed to parse config file at {file_name:?} with error: {e:?}")
-                }
+    if let Some(file_name) = get_file_name(item)
+        && is_config_file(&file_name)
+    {
+        let parsed = from_multi_doc_yaml::<T>(item.path().into());
+        match parsed {
+            Ok(parsed) => {
+                return Some(
+                    parsed
+                        .into_iter()
+                        .map(|val| post_deserialize_fn(file_name.clone(), val))
+                        .collect_vec(),
+                );
+            }
+            Err(e) => {
+                log::warn!("Failed to parse config file at {file_name:?} with error: {e:?}")
             }
         }
     }

@@ -22,11 +22,11 @@ use warpui::elements::{
     ParentAnchor, ParentElement, ParentOffsetBounds, Radius, Stack, Text,
 };
 use warpui::ui_components::components::UiComponent;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warpui::{AppContext, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle};
 
-use crate::appearance::Appearance;
-use crate::context_chips::display_chip::{chip_container, CHIP_BORDER_WIDTH};
-use crate::ui_components::icons::Icon;
+use crate::context_chips::display_chip::{CHIP_BORDER_WIDTH, chip_container};
 use crate::view_components::action_button::{ActionButton, ButtonSize, NakedTheme};
 
 // ---------------------------------------------------------------------------

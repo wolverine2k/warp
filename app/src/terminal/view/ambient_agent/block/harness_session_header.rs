@@ -1,4 +1,5 @@
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warp_terminal::model::BlockId;
 use warpui::elements::{
     ConstrainedBox, CrossAxisAlignment, Flex, Hoverable, MainAxisSize, ParentElement, Shrinkable,
@@ -9,9 +10,8 @@ use warpui::prelude::{Container, MouseStateHandle};
 use warpui::text_layout::ClipConfig;
 use warpui::{AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext};
 
-use crate::terminal::view::PADDING_LEFT;
 use crate::terminal::CLIAgent;
-use crate::ui_components::icons::Icon;
+use crate::terminal::view::PADDING_LEFT;
 
 const CHEVRON_SIZE: f32 = 14.;
 const COLLAPSED_BOTTOM_PADDING: f32 = 8.;

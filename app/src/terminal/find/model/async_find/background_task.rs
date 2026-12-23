@@ -11,16 +11,16 @@ use std::sync::Arc;
 use futures_lite::future::yield_now;
 use instant::Instant;
 use parking_lot::FairMutex;
+use regex_dfas::{FindConfig, RegexDFAs};
+use warp_terminal::model::BlockIndex;
 use warp_terminal::model::grid::Dimensions;
+use warp_terminal::model::grid::grid_handler::GridHandler;
+use warp_terminal::model::index::Point;
 use warpui::{Entity, ModelContext};
 
 use super::work_queue::{FindWorkItem, FindWorkQueue};
 use super::{AbsoluteMatch, AsyncFindConfig, FindTaskMessage};
 use crate::terminal::block_list_element::GridType;
-use crate::terminal::model::find::{FindConfig, RegexDFAs};
-use crate::terminal::model::grid::grid_handler::GridHandler;
-use crate::terminal::model::index::Point;
-use crate::terminal::model::terminal_model::BlockIndex;
 use crate::terminal::model::TerminalModel;
 
 /// Maximum time (in milliseconds) to hold the terminal model lock during a find chunk.

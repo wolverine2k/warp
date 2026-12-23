@@ -4,22 +4,22 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ai::skills::{
-    provider_rank, ParsedSkill, SkillPathOrigin, SkillProvider, SkillReference, SkillScope,
+    ParsedSkill, SkillPathOrigin, SkillProvider, SkillReference, SkillScope, provider_rank,
 };
 pub use file_watchers::{
-    extract_skill_parent_directory, read_skills_from_directories, SkillWatcher, SkillWatcherEvent,
+    SkillWatcher, SkillWatcherEvent, extract_skill_parent_directory, read_skills_from_directories,
 };
-use warp_core::features::FeatureFlag;
+use warp_features::FeatureFlag;
 use warp_util::host_id::HostId;
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warpui::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity};
 
+use super::bundled::{BundledSkill, BundledSkills};
 #[cfg(test)]
 use super::bundled::{
-    activation_for_bundled_skill, build_bundled_skill_context, read_bundled_skills,
-    BundledSkillActivation,
+    BundledSkillActivation, activation_for_bundled_skill, build_bundled_skill_context,
+    read_bundled_skills,
 };
-use super::bundled::{BundledSkill, BundledSkills};
 use super::{ActiveSkillLookupError, SkillDescriptor, SkillManagerEvent, SkillPathQuery};
 use crate::ai::skills::skill_utils::SkillDeduplicator;
 
@@ -47,11 +47,9 @@ pub struct SkillManager {
     /// Remote home skills themselves live in the shared file-skill indexes above,
     /// alongside local home and project skills.
     remote_home_directories: HashMap<HostId, LocalOrRemotePath>,
-    /// When true, all skills in `directory_skills` are in scope regardless of
-    /// the current working directory. Set by `AgentDriver` when a cloud
-    /// environment with configured repos is active, so the agent sees every
-    /// skill from every cloned repo.
+    /// Lists every indexed project skill regardless of the working directory.
     is_cloud_environment: bool,
+    cloud_working_dir: Option<LocalOrRemotePath>,
     #[allow(dead_code)]
     skill_watcher: ModelHandle<SkillWatcher>, // Can't remove this or it'll get cleaned up after new()
 }
@@ -84,14 +82,19 @@ impl SkillManager {
             bundled_skills: BundledSkills::default(),
             remote_home_directories: HashMap::new(),
             is_cloud_environment: false,
+            cloud_working_dir: None,
             skill_watcher,
         }
     }
 
-    /// Marks this manager as running in a cloud environment, enabling all
-    /// directory skills to be in scope regardless of the current working directory.
+    /// Lists every indexed project skill regardless of the working directory.
     pub fn set_cloud_environment(&mut self, value: bool) {
         self.is_cloud_environment = value;
+    }
+
+    /// Sets the working directory used for local-origin listings when no live cwd is known.
+    pub fn set_cloud_working_dir(&mut self, working_dir: PathBuf) {
+        self.cloud_working_dir = Some(LocalOrRemotePath::Local(working_dir));
     }
 
     /// Returns skills available for the given working directory.
@@ -132,15 +135,15 @@ impl SkillManager {
             | (None, LocalOrRemotePath::Remote(_)) => false,
         };
 
-        if let Some(home_dir) = self.home_directory_for_origin(path_origin) {
-            if let Some(home_skill_paths) = self.directory_skills.get(&home_dir) {
-                skill_paths.extend(
-                    home_skill_paths
-                        .iter()
-                        .cloned()
-                        .map(|path| (home_dir.clone(), path)),
-                );
-            }
+        if let Some(home_dir) = self.home_directory_for_origin(path_origin)
+            && let Some(home_skill_paths) = self.directory_skills.get(&home_dir)
+        {
+            skill_paths.extend(
+                home_skill_paths
+                    .iter()
+                    .cloned()
+                    .map(|path| (home_dir.clone(), path)),
+            );
         }
 
         if self.is_cloud_environment {
@@ -154,7 +157,9 @@ impl SkillManager {
                     skill_paths.push((dir.clone(), path.clone()));
                 }
             }
-        } else if let Some(working_directory) = working_directory {
+        } else if let Some(working_directory) =
+            working_directory.or_else(|| self.fallback_working_directory(path_origin))
+        {
             let repo_root = repo_metadata::repositories::DetectedRepositories::as_ref(ctx)
                 .get_root_for_path(working_directory);
 
@@ -174,6 +179,11 @@ impl SkillManager {
                 }
             }
         }
+
+        // A home-tier skill can also be indexed under its own project directory (e.g. a selected
+        // global skill whose repository is an environment repository); list each file once.
+        let mut seen_paths = HashSet::new();
+        skill_paths.retain(|(_, path)| seen_paths.insert(path.clone()));
 
         // Deduplicate skills with identical content installed under the same directory across
         // multiple providers, keeping the skill from the highest-priority provider per
@@ -200,6 +210,18 @@ impl SkillManager {
         }
 
         skills
+    }
+
+    fn fallback_working_directory(
+        &self,
+        path_origin: &SkillPathOrigin,
+    ) -> Option<&LocalOrRemotePath> {
+        match path_origin {
+            SkillPathOrigin::Local => self.cloud_working_dir.as_ref(),
+            SkillPathOrigin::Remote { .. }
+            | SkillPathOrigin::RestoredDisplayOnly
+            | SkillPathOrigin::Unavailable => None,
+        }
     }
 
     /// Returns the currently-known home skill file paths.
@@ -528,9 +550,12 @@ impl SkillManager {
 
     fn handle_skill_watcher_event(
         &mut self,
-        event: SkillWatcherEvent,
+        mut event: SkillWatcherEvent,
         ctx: &mut ModelContext<Self>,
     ) {
+        if let SkillWatcherEvent::SkillsAdded { skills } = &mut event {
+            self.preserve_home_tier_scope(skills);
+        }
         let home_skills_changed = match &event {
             SkillWatcherEvent::SkillsAdded { skills } => {
                 skills.iter().any(|skill| skill.scope == SkillScope::Home)
@@ -550,30 +575,71 @@ impl SkillManager {
                 self.handle_skills_deleted(paths);
             }
         }
-        if home_skills_changed {
-            ctx.emit(SkillManagerEvent::HomeSkillsChanged);
+        ctx.emit(SkillManagerEvent::SkillsChanged {
+            home_skills_changed,
+        });
+    }
+
+    /// Keeps home scope on re-parsed skills already registered at the home tier.
+    fn preserve_home_tier_scope(&self, skills: &mut [ParsedSkill]) {
+        for skill in skills {
+            if self
+                .skills_by_path
+                .get(&skill.path)
+                .is_some_and(|existing| existing.scope == SkillScope::Home)
+            {
+                skill.scope = SkillScope::Home;
+            }
         }
     }
 
     pub fn handle_skills_added(&mut self, skills: Vec<ParsedSkill>) {
         for skill in skills {
-            if let Ok(parent_dir) = extract_skill_parent_directory(&skill.path) {
-                self.directory_skills
-                    .entry(parent_dir)
-                    .or_default()
-                    .insert(skill.path.clone());
+            match extract_skill_parent_directory(&skill.path) {
+                Ok(parent_dir) => {
+                    self.directory_skills
+                        .entry(parent_dir)
+                        .or_default()
+                        .insert(skill.path.clone());
 
-                self.skills_by_name
-                    .entry(skill.name.clone())
-                    .or_default()
-                    .insert(skill.path.clone());
-                self.skills_by_path.insert(skill.path.clone(), skill);
-            } else {
-                log::warn!(
-                    "Could not extract parent directory for skill: {:?}",
-                    skill.path
-                );
+                    self.skills_by_name
+                        .entry(skill.name.clone())
+                        .or_default()
+                        .insert(skill.path.clone());
+                    self.skills_by_path.insert(skill.path.clone(), skill);
+                }
+                _ => {
+                    log::warn!(
+                        "Could not extract parent directory for skill: {:?}",
+                        skill.path
+                    );
+                }
             }
+        }
+    }
+
+    /// Registers skills at personal (home) precedence so they are in scope for every working
+    /// directory, the same as `~/.agents/skills` and other personal skills.
+    ///
+    /// Unlike [`handle_skills_added`], this method does not require each skill's path to follow
+    /// a known provider directory structure: the skills are indexed under the local home
+    /// directory bucket wherever their files live.
+    pub fn add_home_tier_skills(&mut self, skills: Vec<ParsedSkill>) {
+        let Some(home_dir) = dirs::home_dir() else {
+            log::warn!("Home directory unavailable; cannot register home-tier skills");
+            return;
+        };
+        let home_dir = LocalOrRemotePath::Local(home_dir);
+        for skill in skills {
+            self.directory_skills
+                .entry(home_dir.clone())
+                .or_default()
+                .insert(skill.path.clone());
+            self.skills_by_name
+                .entry(skill.name.clone())
+                .or_default()
+                .insert(skill.path.clone());
+            self.skills_by_path.insert(skill.path.clone(), skill);
         }
     }
 
@@ -584,27 +650,20 @@ impl SkillManager {
     }
 
     fn handle_path_deleted(&mut self, path: &LocalOrRemotePath) {
-        // Delete all skills that are affected by this deleted path
-        for (dir, skill_paths) in &self.directory_skills.clone() {
-            if dir.starts_with(path) {
-                // Delete this entire entry and remove all skill_paths under this directory from cache
-                for skill_path in skill_paths {
-                    self.remove_skill_by_path(skill_path);
-                }
-                self.directory_skills.remove(dir);
-            } else if path.starts_with(dir) {
-                // Remove all skills under this directory that is a child of the deleted path
-                for skill_path in skill_paths {
-                    if skill_path.starts_with(path) {
-                        self.remove_skill_by_path(skill_path);
-                        self.directory_skills
-                            .entry(dir.clone())
-                            .or_default()
-                            .remove(skill_path);
-                    }
-                }
-            }
+        // Home-tier buckets may contain skills outside the bucket directory.
+        let deleted_skill_paths: Vec<_> = self
+            .skills_by_path
+            .keys()
+            .filter(|skill_path| skill_path.starts_with(path))
+            .cloned()
+            .collect();
+        for skill_path in deleted_skill_paths {
+            self.remove_skill_by_path(&skill_path);
         }
+        self.directory_skills.retain(|_, skill_paths| {
+            skill_paths.retain(|skill_path| !skill_path.starts_with(path));
+            !skill_paths.is_empty()
+        });
     }
 
     /// Adds a skill to the skill manager for testing purposes.

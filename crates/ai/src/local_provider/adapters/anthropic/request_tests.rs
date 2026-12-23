@@ -281,6 +281,7 @@ fn tool_result_proto_message_becomes_user_tool_result_block() {
                                             content: "file x content".into(),
                                             ..Default::default()
                                         }],
+                                        failed_reads: vec![],
                                     },
                                 )),
                             },
@@ -332,7 +333,7 @@ fn adjacent_same_role_entries_merge_into_single_message() {
                         result: Some(api::message::tool_call_result::Result::ReadFiles(
                             api::ReadFilesResult {
                                 result: Some(api::read_files_result::Result::TextFilesSuccess(
-                                    api::read_files_result::TextFilesSuccess { files: vec![] },
+                                    api::read_files_result::TextFilesSuccess { files: vec![], failed_reads: vec![] },
                                 )),
                             },
                         )),

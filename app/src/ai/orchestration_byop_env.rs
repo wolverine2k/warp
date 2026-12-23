@@ -98,7 +98,7 @@ pub fn byop_env_for_harness(
         // - Gemini CLI: not enabled as a local child harness yet.
         // - Oz / Unknown: handled by the in-process dispatcher, not this module.
         // - Ollama + any third-party harness: Ollama is Native-only per the Phase 5a matrix.
-        Harness::Oz | Harness::Gemini | Harness::Unknown => {}
+        Harness::Oz | Harness::Gemini | Harness::Pi | Harness::Antigravity | Harness::Unknown => {}
     }
 
     env

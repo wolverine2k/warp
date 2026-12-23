@@ -1,4 +1,8 @@
+use cloud_objects::ids::{ClientId, SyncId};
 use pathfinder_color::ColorU;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
+use warp_errors::report_error;
 use warpui::elements::{
     Align, ChildView, ClippedScrollStateHandle, ClippedScrollable, CrossAxisAlignment, Dismiss,
     Element, Flex, MouseStateHandle, ParentElement, ScrollbarWidth,
@@ -11,16 +15,13 @@ use warpui::{
 
 use crate::ai::ambient_agents::github_auth_url::{AuthSource, GithubAuthRedirectTarget};
 use crate::ai::cloud_environments;
-use crate::appearance::Appearance;
 use crate::modal::MODAL_BACKDROP_OPACITY;
 use crate::server::cloud_objects::update_manager::UpdateManager;
-use crate::server::ids::{ClientId, SyncId};
 use crate::settings_view::update_environment_form::{
     EnvironmentFormInitArgs, UpdateEnvironmentForm, UpdateEnvironmentFormEvent,
 };
 use crate::ui_components::buttons::icon_button;
-use crate::ui_components::dialog::{dialog_styles, Dialog};
-use crate::ui_components::icons::Icon;
+use crate::ui_components::dialog::{Dialog, dialog_styles};
 
 const DIALOG_WIDTH: f32 = 600.;
 
@@ -113,7 +114,7 @@ impl HandoffEnvironmentCreationModal {
                 };
 
                 let Some(owner) = owner else {
-                    log::error!("Unable to create environment: not logged in");
+                    report_error!("Unable to create environment: not logged in");
                     ctx.emit(HandoffEnvironmentCreationModalEvent::CreationFailed {
                         error_message: "Not logged in".to_string(),
                     });
@@ -137,7 +138,7 @@ impl HandoffEnvironmentCreationModal {
                         ctx.emit(HandoffEnvironmentCreationModalEvent::Created { env_id });
                     }
                     Err(err) => {
-                        log::error!("Failed to create environment for handoff: {err:#}");
+                        report_error!(&err);
                         ctx.emit(HandoffEnvironmentCreationModalEvent::CreationFailed {
                             error_message: err.to_string(),
                         });

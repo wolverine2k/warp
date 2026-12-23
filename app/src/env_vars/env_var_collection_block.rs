@@ -5,13 +5,15 @@ use std::sync::Arc;
 use lazy_static::lazy_static;
 use parking_lot::RwLock;
 use settings::Setting as _;
-use warp_core::features::FeatureFlag;
 use warp_core::semantic_selection::SemanticSelection;
 use warp_core::ui::Icon;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::theme::color::internal_colors;
+use warp_features::FeatureFlag;
 use warpui::elements::{
-    get_rich_content_position_id, Border, Clipped, Container, CornerRadius, CrossAxisAlignment,
-    Flex, FormattedTextElement, MouseStateHandle, ParentElement, Radius, SavePosition,
-    SelectableArea, SelectionHandle,
+    Border, Clipped, Container, CornerRadius, CrossAxisAlignment, Flex, FormattedTextElement,
+    MouseStateHandle, ParentElement, Radius, SavePosition, SelectableArea, SelectionHandle,
+    get_rich_content_position_id,
 };
 use warpui::keymap::{FixedBinding, Keystroke};
 use warpui::{
@@ -24,15 +26,13 @@ use crate::ai::blocklist::block::view_impl::{
     CONTENT_HORIZONTAL_PADDING, CONTENT_ITEM_VERTICAL_MARGIN,
 };
 use crate::ai::blocklist::inline_action::inline_action_header::{
-    ExpandedConfig, HeaderConfig, InteractionMode, INLINE_ACTION_HORIZONTAL_PADDING,
+    ExpandedConfig, HeaderConfig, INLINE_ACTION_HORIZONTAL_PADDING, InteractionMode,
 };
 use crate::ai::blocklist::inline_action::inline_action_icons::{self};
-use crate::appearance::Appearance;
 use crate::settings::InputModeSettings;
 use crate::terminal::block_list_element::BlockListMenuSource;
 use crate::terminal::block_list_viewport::InputMode;
 use crate::terminal::view::TerminalAction;
-use crate::ui_components::blended_colors;
 use crate::view_components::action_button::{
     ButtonSize, KeystrokeSource, NakedTheme, PrimaryTheme,
 };
@@ -352,7 +352,7 @@ impl View for EnvVarCollectionBlock {
                     appearance.monospace_font_family(),
                     appearance.monospace_font_size(),
                 )
-                .with_color(blended_colors::text_main(theme, theme.background()))
+                .with_color(internal_colors::text_main(theme, theme.background()))
                 .with_line_height_ratio(1.3)
                 .set_selectable(true)
                 .finish(),

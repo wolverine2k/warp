@@ -1,10 +1,10 @@
-pub use cloud_object_models::{AgentConfig, CloudAgentConfig, CloudAgentConfigModel};
+use cloud_object_models::{AgentConfig, CloudAgentConfig};
+use cloud_objects::cloud_object::{
+    GenericStringObjectFormat, GenericStringObjectUniqueKey, JsonObjectType, Revision,
+};
 
 use crate::cloud_object::model::generic_string_model::StringModel;
 use crate::cloud_object::model::json_model::JsonModel;
-use crate::cloud_object::{
-    GenericStringObjectFormat, GenericStringObjectUniqueKey, JsonObjectType, Revision,
-};
 use crate::server::sync_queue::QueueItem;
 
 impl StringModel for AgentConfig {
@@ -34,7 +34,7 @@ impl StringModel for AgentConfig {
         QueueItem::UpdateCloudAgentConfig {
             model: object.model().clone().into(),
             id: object.id,
-            revision: revision_ts.or_else(|| object.metadata.revision.clone()),
+            revision: revision_ts.or(object.metadata.revision),
         }
     }
 

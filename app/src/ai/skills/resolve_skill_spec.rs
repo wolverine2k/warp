@@ -11,13 +11,15 @@
 //! - Applies consistent skill-directory precedence (e.g. `.claude/` vs `.codex/`, etc.).
 //! - Falls back to scanning disk when the manager cache has not warmed yet.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use ai::skills::{
-    home_skills_path, parse_skill, ParsedSkill, SkillProvider, SKILL_PROVIDER_DEFINITIONS,
+    ParsedSkill, SKILL_PROVIDER_DEFINITIONS, SkillProvider, home_skills_path, parse_skill,
 };
-use command::blocking::Command;
 use command::r#async::Command as AsyncCommand;
+use command::blocking::Command;
 use warp_cli::skill::SkillSpec;
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warpui::{AppContext, SingletonEntity as _};
@@ -146,6 +148,7 @@ pub async fn clone_repo_for_skill(
     org: &str,
     repo: &str,
     working_dir: &Path,
+    environment: &HashMap<OsString, OsString>,
 ) -> Result<(), ResolveSkillError> {
     let repo_url = format!("https://github.com/{org}/{repo}.git");
     let target_dir = working_dir.join(repo);
@@ -178,6 +181,7 @@ pub async fn clone_repo_for_skill(
     );
 
     let output = AsyncCommand::new("git")
+        .envs(environment)
         .arg("clone")
         .arg(&repo_url)
         .arg(&target_dir)
@@ -551,12 +555,12 @@ fn get_git_remote_org(repo_path: &Path) -> Option<String> {
 
 fn parse_org_from_git_url(url: &str) -> Option<String> {
     // SSH format: git@github.com:org/repo.git
-    if let Some(rest) = url.strip_prefix("git@") {
-        if let Some(path_start) = rest.find(':') {
-            let path = &rest[path_start + 1..];
-            if let Some(slash_pos) = path.find('/') {
-                return Some(path[..slash_pos].to_string());
-            }
+    if let Some(rest) = url.strip_prefix("git@")
+        && let Some(path_start) = rest.find(':')
+    {
+        let path = &rest[path_start + 1..];
+        if let Some(slash_pos) = path.find('/') {
+            return Some(path[..slash_pos].to_string());
         }
     }
 

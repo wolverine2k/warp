@@ -21,18 +21,21 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use command::r#async::Command;
+use ai::agent::action::AIAgentActionType;
+use cloud_object_models::{CloudAmbientAgentEnvironment, GithubRepo};
+use cloud_objects::ids::SyncId;
 use command::Stdio;
+use command::r#async::Command;
 use futures::future::join_all;
 use tokio::fs as tokio_fs;
 use warp_util::standardized_path::StandardizedPath;
+use warpui::AppContext;
 use warpui::r#async::FutureExt as _;
 
 use crate::ai::agent::conversation::AIConversation;
-use crate::ai::agent::{AIAgentAction, AIAgentActionType, AIAgentOutputMessageType};
-use crate::ai::blocklist::agent_view::agent_input_footer::sort_environments_by_recency;
-use crate::ai::cloud_environments::{CloudAmbientAgentEnvironment, GithubRepo};
-use crate::server::ids::SyncId;
+use crate::ai::agent::{AIAgentAction, AIAgentOutputMessageType};
+use crate::ai::cloud_environments::sort_environments_by_recency;
+use crate::cloud_object::CloudObjectLookup as _;
 
 /// Cap on how many of the conversation's action results we scan for paths,
 /// counted from most-recent backwards. Conversations with more than this many
@@ -174,10 +177,8 @@ fn parse_github_repo(remote_url: &str) -> Option<GithubRepo> {
         rest
     } else if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
         rest
-    } else if let Some(rest) = trimmed.strip_prefix("ssh://git@github.com/") {
-        rest
     } else {
-        return None;
+        trimmed.strip_prefix("ssh://git@github.com/")?
     };
 
     let path_part = path_part.strip_suffix(".git").unwrap_or(path_part);
@@ -199,6 +200,25 @@ pub(crate) async fn resolve_repo_for_path(path: &Path) -> Option<TouchedRepo> {
         .as_deref()
         .and_then(parse_github_repo);
     Some(TouchedRepo { git_root, repo_id })
+}
+
+/// Suggests the available environment whose configured repositories overlap
+/// the Git repository containing `path`.
+pub fn suggest_handoff_environment(
+    path: PathBuf,
+    ctx: &AppContext,
+) -> impl std::future::Future<Output = Option<SyncId>> + Send + 'static {
+    let environments = CloudAmbientAgentEnvironment::get_all(ctx);
+    async move {
+        let touched_repo = resolve_repo_for_path(&path).await?;
+        pick_handoff_overlap_env(
+            &TouchedWorkspace {
+                repos: vec![touched_repo],
+                orphan_files: Vec::new(),
+            },
+            environments,
+        )
+    }
 }
 
 /// Pick the env that has the most overlap with the touched repos, breaking ties by
@@ -305,12 +325,11 @@ pub(crate) fn extract_paths_from_conversation(
 
         // Track the per-exchange cwd unconditionally (it doesn't count as a tool
         // call). Covers `RunShellCommand` cwds without walking action results.
-        if let Some(cwd) = cwd {
-            if let Ok(sp) = StandardizedPath::try_new(cwd) {
-                if seen.insert(sp.clone()) {
-                    paths.push(sp);
-                }
-            }
+        if let Some(cwd) = cwd
+            && let Ok(sp) = StandardizedPath::try_new(cwd)
+            && seen.insert(sp.clone())
+        {
+            paths.push(sp);
         }
 
         let Some(output) = exchange.output_status.output() else {
@@ -375,9 +394,11 @@ fn extract_action_paths(
         | AIAgentActionType::CreateDocuments(_)
         | AIAgentActionType::UseComputer(_)
         | AIAgentActionType::RequestComputerUse(_)
+        | AIAgentActionType::StartRecording { .. }
+        | AIAgentActionType::Narrate { .. }
+        | AIAgentActionType::StopRecording { .. }
         | AIAgentActionType::ReadSkill(_)
         | AIAgentActionType::FetchConversation { .. }
-        | AIAgentActionType::StartAgent { .. }
         | AIAgentActionType::SendMessageToAgent { .. }
         | AIAgentActionType::TransferShellCommandControlToUser { .. }
         | AIAgentActionType::AskUserQuestion { .. }

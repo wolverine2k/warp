@@ -1,4 +1,4 @@
-use crate::schema;
+use warp_graphql_schema::schema;
 #[derive(cynic::Enum, Clone, Debug)]
 pub enum Experiment {
     AgentModeAnalyticsControl,
@@ -13,6 +13,8 @@ pub enum Experiment {
     AgentOnboardingControl,
     AgentOnboardingSkippable,
     AgentOnboardingUnskippable,
+    OnboardingChooseHowToStartControl,
+    OnboardingChooseHowToStartExperiment,
     BuildPlanAutoReloadBannerToggle,
     BuildPlanAutoReloadControl,
     BuildPlanAutoReloadPostPurchaseModal,
@@ -26,6 +28,8 @@ pub enum Experiment {
     FreeTierToBuildConversionInterstitialEmail,
     FreeTierToBuildConversionInterstitialOnly,
     LinuxLaunchExperiment,
+    MacosRunnersControl,
+    MacosRunnersExperiment,
     MultiAgentControl,
     MultiAgentExperiment,
     MultiArmReverseAiTrialControl,

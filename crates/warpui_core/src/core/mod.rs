@@ -3,6 +3,7 @@ mod app;
 mod autotracking;
 mod entity;
 mod model;
+mod spawn;
 mod view;
 mod window;
 
@@ -31,7 +32,7 @@ pub use window::*;
 
 use crate::platform::{self, FullscreenState, WindowBounds, WindowStyle};
 use crate::rendering::OnGPUDeviceSelected;
-use crate::{keymap, Element};
+use crate::{Element, keymap};
 
 /// A unique identifier for a display.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +161,7 @@ struct GlobalShortcut {
 #[derivative(Debug)]
 pub struct AddWindowOptions {
     pub background_blur_radius_pixels: Option<u8>,
-    pub background_blur_texture: bool,
+    pub background_backdrop: platform::WindowBackdrop,
     pub window_style: WindowStyle,
     pub window_bounds: WindowBounds,
     pub title: Option<String>,
@@ -318,12 +319,12 @@ where
         let mut ctx = ViewContext::new(app, window_id, view_id);
         View::on_focus(self, focus_ctx, &mut ctx);
         // Send notification to a11y tools that the view gained focus
-        if focus_ctx.is_self_focused() {
-            if let Some(accessibility_contents) = View::accessibility_contents(self, app) {
-                app.platform_delegate.set_accessibility_contents(
-                    accessibility_contents.with_verbosity(app.a11y_verbosity),
-                );
-            }
+        if focus_ctx.is_self_focused()
+            && let Some(accessibility_contents) = View::accessibility_contents(self, app)
+        {
+            app.platform_delegate.set_accessibility_contents(
+                accessibility_contents.with_verbosity(app.a11y_verbosity),
+            );
         }
     }
 
@@ -566,7 +567,6 @@ enum TaskCallback {
         callback: Box<ViewFromFutureCallback>,
     },
     ViewFromStream {
-        window_id: WindowId,
         view_id: EntityId,
         on_item: Box<ViewFromStreamItemCallback>,
         on_done: Box<ViewFromStreamDoneCallback>,

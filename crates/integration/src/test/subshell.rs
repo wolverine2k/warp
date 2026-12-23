@@ -12,14 +12,14 @@ use warp::integration_testing::terminal::util::current_shell_starter_and_version
 use warp::integration_testing::terminal::wait_until_bootstrapped_single_pane_for_tab;
 use warp::integration_testing::view_getters::single_input_view_for_tab;
 use warp::root_view::SubshellCommandArg;
-use warp::terminal::shell::ShellType;
 use warp::terminal::warpify::settings::AddedSubshellCommands;
+use warp_terminal::shell::ShellType;
 use warpui_core::integration::{AssertionOutcome, TestStep};
-use warpui_core::windowing::state::ApplicationStage;
 use warpui_core::windowing::WindowManager;
-use warpui_core::{async_assert, UpdateModel};
+use warpui_core::windowing::state::ApplicationStage;
+use warpui_core::{UpdateModel, async_assert};
 
-use super::{new_builder, Builder};
+use super::{Builder, new_builder};
 use crate::util::skip_if_powershell_core_2303;
 
 /// Generates an integration test that asserts that a local subshell of the given shell type can be

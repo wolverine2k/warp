@@ -3,8 +3,15 @@ use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
 
+use cloud_object_models::{CloudWorkflow, WorkflowId};
+use cloud_objects::ids::{HashableId, ToServerId};
 use string_offset::{ByteOffset, CharOffset};
+use warp_completer::ParsedTokensSnapshot;
 use warp_completer::signatures::CommandRegistry;
+use warp_completer::util::parse_current_commands_and_tokens;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
+use warp_core::ui::theme::AnsiColorIdentifier;
 use warp_editor::content::anchor::Anchor;
 use warp_editor::content::buffer::Buffer;
 use warp_editor::content::selection_model::BufferSelectionModel;
@@ -20,29 +27,20 @@ use warpui::ui_components::components::UiComponent;
 use warpui::{AppContext, Element, Entity, ModelAsRef, ModelContext, ModelHandle, SingletonEntity};
 
 use super::embedded_item::EmbeddedWorkflow;
-use super::keys::{custom_action_to_display, NotebookKeybindings};
+use super::keys::{NotebookKeybindings, custom_action_to_display};
 use super::model::ChildModelHandle;
 use super::notebook_command::{
     parsed_token_to_color_style_ranges, transform_ansi_color_to_solid_color,
 };
 use super::view::EditorViewAction;
-use super::{rich_text_styles, NotebookWorkflow};
-use crate::appearance::Appearance;
-use crate::cloud_object::model::persistence::CloudModel;
+use super::{NotebookWorkflow, rich_text_styles};
 use crate::cloud_object::CloudObject;
+use crate::cloud_object::model::persistence::CloudModel;
 use crate::completer::SessionAgnosticContext;
 use crate::notebooks::styles::block_footer_action_button;
 use crate::notebooks::telemetry::{ActionEntrypoint, BlockInfo};
-use crate::server::ids::{HashableId, ToServerId};
 use crate::settings::FontSettings;
-use crate::terminal::input::decorations::{
-    parse_current_commands_and_tokens, ParsedTokensSnapshot,
-};
-use crate::themes::theme::AnsiColorIdentifier;
-use crate::ui_components::icons::Icon;
 use crate::util::bindings::CustomAction;
-use crate::workflows::{CloudWorkflow, WorkflowId};
-
 #[derive(Default)]
 struct MouseStateHandles {
     insert_button_state: MouseStateHandle,
@@ -185,13 +183,7 @@ impl NotebookEmbed {
         cloud_model
             .get_by_uid(&id.to_server_id().uid())
             .and_then(|object| object.as_any().downcast_ref::<CloudWorkflow>())
-            .and_then(|workflow| {
-                if workflow.is_trashed(cloud_model) {
-                    None
-                } else {
-                    Some(workflow)
-                }
-            })
+            .filter(|&workflow| !workflow.is_trashed(cloud_model))
     }
 
     pub fn start_offset(&self, ctx: &impl ModelAsRef) -> Option<CharOffset> {

@@ -1,4 +1,5 @@
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warpui::elements::{
     ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Element, Flex, MainAxisAlignment,
     MainAxisSize, MouseStateHandle, ParentElement, Radius, Shrinkable, Text,
@@ -10,7 +11,6 @@ use super::inline_action_header::{
     ICON_MARGIN, INLINE_ACTION_HEADER_VERTICAL_PADDING, INLINE_ACTION_HORIZONTAL_PADDING,
 };
 use super::inline_action_icons::icon_size;
-use crate::ui_components::icons::Icon;
 
 pub fn render_search_results_header(
     title_text: String,
@@ -113,7 +113,9 @@ pub fn render_results_body_container(body: Box<dyn Element>, app: &AppContext) -
         .finish()
 }
 
-pub fn render_loading_header(
+/// Renders a single-line status header (icon + title) for a loading, cancelled, or
+/// error state; the caller-supplied icon conveys the status.
+pub fn render_status_header(
     text: String,
     icon: warpui::elements::Icon,
     app: &AppContext,

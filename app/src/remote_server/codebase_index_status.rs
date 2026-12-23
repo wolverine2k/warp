@@ -1,12 +1,11 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ::ai::index::full_source_code_embedding::SyncProgress;
 use ::ai::index::full_source_code_embedding::manager::{
     CodebaseIndexFinishedStatus, CodebaseIndexStatus as LocalCodebaseIndexStatus,
 };
-use ::ai::index::full_source_code_embedding::SyncProgress;
-
-use super::proto::{CodebaseIndexStatus, CodebaseIndexStatusState};
+use ::remote_server::proto::{CodebaseIndexStatus, CodebaseIndexStatusState};
 
 fn current_epoch_millis() -> u64 {
     SystemTime::now()

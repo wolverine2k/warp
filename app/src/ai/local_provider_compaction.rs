@@ -10,7 +10,7 @@
 use warp_multi_agent_api::response_event::stream_finished::TokenUsage;
 use warpui::ModelContext;
 
-use crate::ai::agent::conversation::AIConversationId;
+use ai_types::AIConversationId;
 use crate::ai::blocklist::BlocklistAIController;
 use crate::ai::compaction_dispatcher::CompactionDispatcher;
 

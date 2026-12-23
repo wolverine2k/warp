@@ -13,7 +13,7 @@ use warp_multi_agent_api::response_event::stream_finished::TokenUsage;
 use warp_multi_agent_api::{self as api};
 use warpui::{AppContext, ModelContext, SingletonEntity};
 
-use crate::ai::agent::conversation::AIConversationId;
+use ai_types::AIConversationId;
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
 use crate::ai::blocklist::BlocklistAIController;
 use crate::ai::local_provider_config;

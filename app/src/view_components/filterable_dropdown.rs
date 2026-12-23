@@ -1,5 +1,7 @@
 use std::marker::PhantomData;
 
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons;
 use warp_editor::editor::NavigationKey;
 use warpui::elements::{
     Align, Border, ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CornerRadius,
@@ -17,16 +19,14 @@ use warpui::{
 };
 
 use super::dropdown::{
-    DropdownAction, DropdownItem, DropdownItemAction, MenuHeaderTextFormatter, DROPDOWN_PADDING,
+    DROPDOWN_PADDING, DropdownAction, DropdownItem, DropdownItemAction, MenuHeaderTextFormatter,
     TOP_MENU_BAR_HEIGHT, TOP_MENU_BAR_MAX_WIDTH,
 };
-use crate::appearance::Appearance;
 use crate::editor::{
     EditorView, Event as EditorEvent, PropagateAndNoOpNavigationKeys, SingleLineEditorOptions,
     TextOptions,
 };
 use crate::menu::{Event as MenuEvent, Menu, MenuItem, MenuVariant};
-use crate::ui_components::icons;
 
 const EMPTY_DROPDOWN_HEIGHT: f32 = 50.0;
 
@@ -435,10 +435,10 @@ where
     pub(crate) fn toggle_expanded(&mut self, ctx: &mut ViewContext<Self>) {
         self.is_expanded = !self.is_expanded;
         if self.is_expanded {
-            if self.match_menu_width_to_top_bar {
-                if let Some(bounds) = ctx.element_position_by_id(self.top_bar_label()) {
-                    self.set_menu_width(bounds.width(), ctx);
-                }
+            if self.match_menu_width_to_top_bar
+                && let Some(bounds) = ctx.element_position_by_id(self.top_bar_label())
+            {
+                self.set_menu_width(bounds.width(), ctx);
             }
             ctx.focus(&self.filter_editor);
             ctx.emit(FilterableDropdownEvent::ToggleExpanded);

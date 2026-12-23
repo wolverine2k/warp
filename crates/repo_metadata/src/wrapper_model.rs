@@ -8,7 +8,7 @@
 #[cfg(feature = "local_fs")]
 use std::path::Path;
 
-use warp_core::HostId;
+use warp_util::host_id::HostId;
 use warp_util::standardized_path::StandardizedPath;
 use warpui_core::{AppContext, ModelContext, ModelHandle, SingletonEntity};
 
@@ -352,6 +352,23 @@ impl RepoMetadataModel {
         let dir_path = dir_path.clone();
         self.local.update(ctx, |local, ctx| {
             local.load_directory(&repo_root, &dir_path, ctx)
+        })
+    }
+
+    /// Loads a specific directory inside an already-tracked local tree and returns a future that
+    /// resolves once the async load has been applied or rejected.
+    #[cfg(feature = "local_fs")]
+    pub fn load_directory_with_completion(
+        &self,
+        repo_root: &StandardizedPath,
+        dir_path: &StandardizedPath,
+        ctx: &mut ModelContext<Self>,
+    ) -> Result<futures::future::BoxFuture<'static, Result<(), RepoMetadataError>>, RepoMetadataError>
+    {
+        let repo_root = repo_root.clone();
+        let dir_path = dir_path.clone();
+        self.local.update(ctx, |local, ctx| {
+            local.load_directory_with_completion(&repo_root, &dir_path, ctx)
         })
     }
 

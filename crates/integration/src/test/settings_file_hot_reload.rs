@@ -7,14 +7,14 @@
 use std::time::Duration;
 
 use settings::Setting as _;
-use warp::features::FeatureFlag;
 use warp::integration_testing::step::new_step_with_default_assertions;
 use warp::integration_testing::terminal::wait_until_bootstrapped_single_pane_for_tab;
 use warp::settings::FontSettings;
+use warp_features::FeatureFlag;
 use warpui_core::integration::TestStep;
-use warpui_core::{async_assert_eq, SingletonEntity};
+use warpui_core::{SingletonEntity, async_assert_eq};
 
-use super::{new_builder, Builder};
+use super::{Builder, new_builder};
 
 /// Helper: returns the path to the TOML settings file.
 fn toml_file_path() -> std::path::PathBuf {

@@ -9,14 +9,14 @@ use std::sync::Arc;
 
 use repo_metadata::file_tree_store::FileTreeEntryState;
 use repo_metadata::{FileMetadata, FileTreeEntry};
+use warp_core::send_telemetry_from_ctx;
 use warp_util::standardized_path::StandardizedPath;
-use warpui::elements::MouseStateHandle;
 use warpui::ViewContext;
+use warpui::elements::MouseStateHandle;
 
 use super::{FileTreeIdentifier, FileTreeItem, FileTreeView};
-use crate::code::file_tree::view::{PendingEdit, PendingEditKind};
 use crate::code::file_tree::FileTreeEvent;
-use crate::send_telemetry_from_ctx;
+use crate::code::file_tree::view::{PendingEdit, PendingEditKind};
 use crate::server::telemetry::TelemetryEvent;
 
 /// Custom ordering function for items in the file tree.
@@ -255,10 +255,10 @@ impl FileTreeView {
                 view.clear_buffer(ctx);
             });
             // Only remove placeholder in the create-new-file flow.
-            if pending_edit.kind == PendingEditKind::CreateNewFile {
-                if let Some(root_dir) = self.root_directories.get_mut(&id.root) {
-                    root_dir.items.remove(id.index);
-                }
+            if pending_edit.kind == PendingEditKind::CreateNewFile
+                && let Some(root_dir) = self.root_directories.get_mut(&id.root)
+            {
+                root_dir.items.remove(id.index);
             }
         }
         ctx.notify();

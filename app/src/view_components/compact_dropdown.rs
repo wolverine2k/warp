@@ -1,6 +1,9 @@
 use std::marker::PhantomData;
 
 use pathfinder_geometry::vector::vec2f;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
+use warp_core::ui::theme::Fill;
 use warpui::elements::{
     Border, ChildAnchor, ConstrainedBox, CornerRadius, CrossAxisAlignment, Flex,
     Icon as WarpUiIcon, MainAxisAlignment, MouseStateHandle, OffsetPositioning, ParentElement,
@@ -15,10 +18,7 @@ use warpui::{
 };
 
 use super::dropdown::{DropdownAction, DropdownItemAction};
-use crate::appearance::Appearance;
 use crate::menu::{Event as MenuEvent, Menu, MenuItem, MenuItemFields, MenuVariant};
-use crate::themes::theme::Fill;
-use crate::ui_components::icons::Icon;
 
 #[cfg(test)]
 #[path = "compact_dropdown_tests.rs"]
@@ -125,14 +125,14 @@ impl<A: DropdownItemAction> CompactDropdown<A> {
             .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
             .with_cross_axis_alignment(CrossAxisAlignment::Center);
 
-        if let Some(MenuItem::Item(fields)) = self.dropdown.as_ref(app).selected_item() {
-            if let Some(icon) = fields.icon() {
-                let icon_color = fields
-                    .override_icon_color()
-                    .unwrap_or_else(|| appearance.theme().active_ui_text_color());
-                button_label
-                    .add_child(self.render_sized_icon(appearance, icon.to_warpui_icon(icon_color)));
-            }
+        if let Some(MenuItem::Item(fields)) = self.dropdown.as_ref(app).selected_item()
+            && let Some(icon) = fields.icon()
+        {
+            let icon_color = fields
+                .override_icon_color()
+                .unwrap_or_else(|| appearance.theme().active_ui_text_color());
+            button_label
+                .add_child(self.render_sized_icon(appearance, icon.to_warpui_icon(icon_color)));
         }
 
         button_label.add_child(self.render_sized_icon(

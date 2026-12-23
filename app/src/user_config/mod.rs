@@ -8,6 +8,7 @@ mod imp;
 use std::path::Path;
 use std::path::PathBuf;
 
+use cloud_object_models::Workflow;
 pub(crate) use imp::load_tab_configs;
 #[cfg(feature = "local_fs")]
 pub use imp::load_workflows;
@@ -20,7 +21,6 @@ use crate::ai::custom_model_routers::{CustomModelRouter, ModelConfigError};
 use crate::launch_configs::launch_config::LaunchConfig;
 use crate::tab_configs::{TabConfig, TabConfigError};
 use crate::themes::theme::{ThemeKind, WarpThemeConfig};
-use crate::workflows::workflow::Workflow;
 
 lazy_static! {
     pub static ref LAUNCH_CONFIG_COMMENT: String = format!(
@@ -107,7 +107,7 @@ pub struct WarpConfig {
 /// Additional platform-dependent functionality can be found in impl blocks
 /// in native.rs and wasm.rs.
 impl WarpConfig {
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "tui", feature = "test-util")))]
     pub fn mock(_ctx: &mut ModelContext<Self>) -> Self {
         Self {
             theme_config: WarpThemeConfig::new(),
@@ -294,13 +294,13 @@ pub(crate) fn materialize_default_worktree_config(
 
     replace_default_worktree_placeholders(&mut toml_value, repo_path, pane_type, &worktree_path);
 
-    if let Some(doc) = toml_value.as_table_mut() {
-        if let Some(params) = doc.get_mut("params").and_then(toml::Value::as_table_mut) {
-            params.remove("repo");
-            params.remove("pane_type");
-            if params.is_empty() {
-                doc.remove("params");
-            }
+    if let Some(doc) = toml_value.as_table_mut()
+        && let Some(params) = doc.get_mut("params").and_then(toml::Value::as_table_mut)
+    {
+        params.remove("repo");
+        params.remove("pane_type");
+        if params.is_empty() {
+            doc.remove("params");
         }
     }
 

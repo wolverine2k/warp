@@ -1,5 +1,5 @@
-use std::collections::hash_map::{Entry, OccupiedEntry};
 use std::collections::HashMap;
+use std::collections::hash_map::{Entry, OccupiedEntry};
 #[cfg(feature = "local_fs")]
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -7,21 +7,21 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "local_fs")]
 use aho_corasick::{AhoCorasick, MatchKind};
 #[cfg(feature = "local_fs")]
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
+use cloud_objects::drive::CloudObjectTypeAndId;
 #[cfg(feature = "local_fs")]
 use futures::AsyncWriteExt;
+use warp_core::safe_warn;
 use warp_util::path::ShellFamily;
+use warpui::r#async::SpawnedFutureHandle;
 use warpui::platform::file_picker::FilePickerError;
 use warpui::platform::{FilePickerConfiguration, OperatingSystem};
-use warpui::r#async::SpawnedFutureHandle;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity, WindowId};
 
-use super::CloudObjectTypeAndId;
-use crate::cloud_object::model::persistence::CloudModel;
 use crate::cloud_object::Space;
-use crate::safe_warn;
+use crate::cloud_object::model::persistence::CloudModel;
 use crate::view_components::DismissibleToast;
-use crate::workspace::{active_terminal_in_window, ToastStack};
+use crate::workspace::{ToastStack, active_terminal_in_window};
 #[cfg(feature = "local_fs")]
 use crate::{
     notebooks::export_notebook, server::cloud_objects::update_manager::get_duplicate_object_name,
@@ -501,7 +501,7 @@ async fn write_object(
             }
             Err(err) => {
                 return Err(anyhow::Error::new(err)
-                    .context(format!("could not create {}", current_path.display())))
+                    .context(format!("could not create {}", current_path.display())));
             }
         }
     }
@@ -520,7 +520,7 @@ fn make_forbidden_filenames_matcher() -> AhoCorasick {
     // NTFS (Windows) disallows ASCII control characters in path names.
     let ascii_control = 0x00..0x1f;
     // These characters are disallowed by UNIX filesystems, APFS or HFS+ (macOS), or NTFS.
-    let forbidden = [b'/', b':', b'#', b'*', b'<', b'>', b'?', b'\\', b'|'];
+    let forbidden = *b"/:#*<>?\\|";
 
     let patterns = ascii_control.chain(forbidden).map(|ch| [ch]);
     AhoCorasick::builder()

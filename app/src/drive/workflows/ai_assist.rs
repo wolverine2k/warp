@@ -1,17 +1,17 @@
+use cloud_object_models::{Argument, Workflow};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use warp_core::send_telemetry_from_ctx;
 use warp_graphql::mutations::generate_metadata_for_command::{
     GenerateMetadataForCommandFailureType, GenerateMetadataForCommandSuccess,
 };
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::{SingletonEntity, ViewContext};
 
 use super::arguments::ArgumentsState;
 use super::modal::{AiAssistState, WorkflowModal, WorkflowModalEvent};
 use crate::ai::AIRequestUsageModel;
-use crate::auth::AuthStateProvider;
-use crate::send_telemetry_from_ctx;
 use crate::server::telemetry::TelemetryEvent;
-use crate::workflows::workflow::{Argument, Workflow};
 use crate::workspaces::user_workspaces::UserWorkspaces;
 
 /// Generated command metadata from server.
@@ -138,7 +138,7 @@ impl WorkflowModal {
                         if let GeneratedCommandMetadataError::RateLimited = err {
                             let auth_state = AuthStateProvider::as_ref(ctx).get();
                             let current_user_id = auth_state.user_id().unwrap_or_default();
-                            if let Some(team) = UserWorkspaces::as_ref(ctx).current_team() {
+                            if let Some(team) = UserWorkspaces::as_ref(ctx).team_for_view(ctx) {
                                 let current_user_email =
                                     auth_state.user_email().unwrap_or_default();
                                 let has_admin_permissions = team.has_admin_permissions(&current_user_email);

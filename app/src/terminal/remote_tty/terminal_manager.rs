@@ -1,29 +1,31 @@
 use std::any::Any;
-use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
 
 use async_channel::{Receiver, Sender, TrySendError};
 use parking_lot::FairMutex;
 use pathfinder_geometry::vector::Vector2F;
+use warp_terminal::SizeInfo;
+use warp_terminal::event_listener::ChannelEventListener;
+use warp_terminal::shell::{ShellName, ShellType};
+use warp_terminal::writeable_pty::Message;
 use warpui::{AppContext, ModelHandle, ViewHandle, WindowId};
 
 use crate::ai::blocklist::InputConfig;
 use crate::context_chips::prompt_type::PromptType;
 use crate::pane_group::TerminalViewResources;
 use crate::persistence::ModelEvent;
-use crate::terminal::event_listener::ChannelEventListener;
 use crate::terminal::model::session::Sessions;
 use crate::terminal::model_events::ModelEventDispatcher;
 use crate::terminal::remote_tty::event_loop::EventLoop;
-use crate::terminal::shell::{ShellName, ShellType};
+use crate::terminal::terminal_manager::BlockSpacing;
 use crate::terminal::writeable_pty::pty_controller::{EventLoopSendError, EventLoopSender};
 use crate::terminal::writeable_pty::terminal_manager_util::{
     init_pty_controller_model, wire_up_pty_controller_with_surface,
 };
-use crate::terminal::writeable_pty::{self, Message};
 use crate::terminal::{
-    terminal_manager, ShellLaunchState, SizeInfo, TerminalManager as TerminalManagerTrait,
-    TerminalModel, TerminalView,
+    ShellLaunchState, TerminalManager as TerminalManagerTrait, TerminalModel, TerminalView,
+    terminal_manager, writeable_pty,
 };
 
 type PtyController = writeable_pty::PtyController<Sender<Message>>;
@@ -86,6 +88,7 @@ impl TerminalManager {
                 display_name: ShellName::blank(),
                 shell_type: ShellType::Zsh,
             },
+            BlockSpacing::for_gui(ctx),
             ctx,
         );
 

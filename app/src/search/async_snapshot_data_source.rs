@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
+use warp_search_core::data_source::{Query, QueryResult};
+use warp_search_core::mixer::{AsyncDataSource, DataSourceRunErrorWrapper};
 use warpui::{Action, AppContext};
-
-use crate::search::data_source::{Query, QueryResult};
-use crate::search::mixer::{AsyncDataSource, BoxFuture, DataSourceRunErrorWrapper};
+use warpui_core::r#async::BoxFuture;
 
 type SnapshotFn<S> = dyn Fn(&Query, &AppContext) -> S + Send + Sync;
 
@@ -36,10 +36,13 @@ where
 {
     pub fn new(
         snapshot_fn: impl Fn(&Query, &AppContext) -> S + Send + Sync + 'static,
-        match_fn: impl Fn(S) -> BoxFuture<'static, Result<Vec<QueryResult<A>>, DataSourceRunErrorWrapper>>
-            + Send
-            + Sync
-            + 'static,
+        match_fn: impl Fn(
+            S,
+        )
+            -> BoxFuture<'static, Result<Vec<QueryResult<A>>, DataSourceRunErrorWrapper>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
             snapshot_fn: Arc::new(snapshot_fn),

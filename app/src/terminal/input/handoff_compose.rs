@@ -1,10 +1,10 @@
 //! Tracks the `&` prefix mode drafting state in the local input while the user
 //! writes a cloud handoff prompt, before a cloud pane/model exists.
 
+use cloud_objects::ids::SyncId;
 use warpui::{Entity, ModelContext};
 
 use crate::ai::ambient_agents::telemetry::HandoffEntryPoint;
-use crate::server::ids::SyncId;
 
 #[derive(Clone)]
 pub enum HandoffComposeStateEvent {
@@ -92,6 +92,14 @@ impl HandoffComposeState {
         if self.selected_environment_id.is_none() {
             self.set_environment_id(Some(environment_id), false, ctx);
         }
+    }
+
+    pub(crate) fn clear_environment_for_scope_change(&mut self, ctx: &mut ModelContext<Self>) {
+        if self.selected_environment_id.take().is_none() {
+            return;
+        }
+        self.has_explicit_environment_selection = false;
+        ctx.emit(HandoffComposeStateEvent::EnvironmentSelected);
     }
 }
 

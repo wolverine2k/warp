@@ -1,54 +1,58 @@
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
+use cloud_object_client::InitialLoadResponse;
+use cloud_object_models::{
+    CloudNotebook, CloudNotebookModel, ServerCloudObject, ServerNotebook, UserProfileWithUID,
+    Workflow,
+};
+use cloud_objects::cloud_object::{Owner, Revision, ServerMetadata, ServerPermissions};
+use cloud_objects::ids::ClientId;
+use cloud_objects::ids::SyncId::ServerId;
 use futures_util::future::BoxFuture;
 use itertools::Itertools;
 use warp_core::ui::appearance::Appearance;
 use warp_editor::editor::EditorView;
+use warp_server_auth::auth_state::AuthStateProvider;
+use warp_server_auth::user::{TEST_USER_EMAIL, TEST_USER_UID};
+use warp_server_auth::user_uid::UserUid;
+use warpui::r#async::Timer;
 use warpui::platform::WindowStyle;
 use warpui::presenter::ChildView;
-use warpui::r#async::Timer;
 use warpui::telemetry::EventPayload;
 use warpui::{
     AddSingletonModel, App, AppContext, Element, Entity, SingletonEntity, TypedActionView, View,
     ViewHandle, WindowId,
 };
 
-use super::{NotebookEvent, NotebookView, EDIT_WINDOW_DURATION, SAVE_PERIOD};
+use super::{EDIT_WINDOW_DURATION, NotebookEvent, NotebookView};
 use crate::auth::auth_manager::AuthManager;
-use crate::auth::user::{TEST_USER_EMAIL, TEST_USER_UID};
-use crate::auth::{AuthStateProvider, UserUid};
 use crate::cloud_object::model::actions::ObjectActions;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::cloud_object::model::view::{CloudViewModel, Editor, EditorState};
-use crate::cloud_object::{
-    Owner, Revision, ServerCloudObject, ServerMetadata, ServerNotebook, ServerPermissions,
-};
 use crate::drive::OpenWarpDriveObjectSettings;
 use crate::editor::{DisplayPoint, EditorAction, InteractionState, SelectAction};
 use crate::network::NetworkStatus;
+use crate::notebooks::NotebookLocation;
 use crate::notebooks::active_notebook_data::Mode;
 use crate::notebooks::editor::keys::NotebookKeybindings;
 use crate::notebooks::editor::notebook_command::NotebookCommand;
 use crate::notebooks::editor::view::EditorViewAction;
 use crate::notebooks::notebook::FocusedComponent;
-use crate::notebooks::{CloudNotebook, CloudNotebookModel, NotebookLocation};
 use crate::pane_group::PaneEvent;
 use crate::search::files::model::FileSearchModel;
-use crate::server::cloud_objects::update_manager::{InitialLoadResponse, UpdateManager};
-use crate::server::ids::ClientId;
-use crate::server::ids::SyncId::ServerId;
+use crate::server::cloud_objects::update_manager::UpdateManager;
 use crate::server::server_api::ServerApiProvider;
 use crate::server::sync_queue::{QueueItem, SyncQueue, SyncQueueEvent};
 use crate::server::telemetry::context_provider::AppTelemetryContextProvider;
 use crate::settings_view::keybindings::KeybindingChangedNotifier;
 use crate::terminal::keys::TerminalKeybindings;
+use crate::test_util::assert_eventually;
 use crate::test_util::settings::initialize_settings_for_tests;
-use crate::workflows::workflow::Workflow;
 use crate::workflows::{WorkflowSource, WorkflowType};
 use crate::workspace::ActiveSession;
 use crate::workspaces::team_tester::TeamTesterStatus;
-use crate::workspaces::user_profiles::{UserProfileWithUID, UserProfiles};
+use crate::workspaces::user_profiles::UserProfiles;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 use crate::{GlobalResourceHandles, GlobalResourceHandlesProvider, PrivacySettings};
 
@@ -207,16 +211,12 @@ async fn initial_load(app: &mut App, updated_notebooks: impl Into<Vec<ServerNote
 
 /// Wait for all edits to be saved.
 async fn ensure_saved(app: &mut App, notebook_view: &ViewHandle<NotebookView>) {
-    loop {
-        let has_edits = notebook_view.read(app, |notebook, _| {
+    assert_eventually!(
+        4000 => !notebook_view.read(app, |notebook, _| {
             notebook.content_is_dirty || notebook.title_is_dirty
-        });
-        if has_edits {
-            Timer::after(SAVE_PERIOD).await;
-        } else {
-            break;
-        }
-    }
+        }),
+        "timed out after ~20s waiting for notebook edits to save"
+    );
 
     // Ensure that any updates from the debounced save were processed.
     app.update(|_| ());
@@ -243,6 +243,19 @@ echo hello
             ),
         )
         .await;
+
+        notebook
+            .read(&app, |notebook, ctx| {
+                notebook
+                    .input
+                    .as_ref(ctx)
+                    .model()
+                    .as_ref(ctx)
+                    .render_state()
+                    .as_ref(ctx)
+                    .layout_complete()
+            })
+            .await;
 
         // First, make sure the editor is focused.
         notebook.update(&mut app, |notebook, ctx| {
@@ -899,10 +912,12 @@ fn test_conflicting_notebook_read_only() {
         });
 
         notebook_view.read(&app, |notebook_view, ctx| {
-            assert!(notebook_view
-                .active_notebook_data
-                .as_ref(ctx)
-                .has_conflicts(ctx));
+            assert!(
+                notebook_view
+                    .active_notebook_data
+                    .as_ref(ctx)
+                    .has_conflicts(ctx)
+            );
             assert_eq!(notebook_view.mode(ctx), Mode::View);
         })
     });

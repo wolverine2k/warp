@@ -5,28 +5,29 @@ use async_channel::TryRecvError;
 use parking_lot::Mutex;
 use string_offset::CharOffset;
 use tempfile::tempdir;
+use warp_core::ui::appearance::Appearance;
 use warp_editor::content::mermaid_diagram::mermaid_asset_source;
 use warp_editor::render::element::RichTextAction;
 use warp_editor::render::model::{
     BlockItem, BlockSpacing, HitTestBlockType, ImageBlockConfig, Location, RenderEvent,
 };
+use warp_features::FeatureFlag;
+use warp_server_auth::auth_state::AuthStateProvider;
+use warp_terminal::shell::{ShellLaunchData, ShellType};
 use warp_util::user_input::UserInput;
 use warpui::assets::asset_cache::{AssetCache, AssetState};
+use warpui::r#async::block_on;
 use warpui::event::ModifiersState;
 use warpui::image_cache::ImageType;
 use warpui::platform::WindowStyle;
 use warpui::presenter::ChildView;
-use warpui::r#async::block_on;
 use warpui::units::Pixels;
 use warpui::windowing::WindowManager;
 use warpui::{App, Element, Entity, SingletonEntity, TypedActionView, View, ViewHandle, WindowId};
 
 use super::{EditorViewAction, LayoutAffectingAssetLoad, RichTextEditorConfig, RichTextEditorView};
-use crate::appearance::Appearance;
-use crate::auth::AuthStateProvider;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::editor::InteractionState;
-use crate::features::FeatureFlag;
 use crate::notebooks::editor::keys::NotebookKeybindings;
 use crate::notebooks::editor::link_editor::LinkEditorAction;
 use crate::notebooks::editor::model::NotebooksEditorModel;
@@ -40,8 +41,6 @@ use crate::settings::FontSettings;
 use crate::settings_view::keybindings::KeybindingChangedNotifier;
 use crate::terminal::keys::TerminalKeybindings;
 use crate::terminal::model::session::Session;
-use crate::terminal::shell::ShellType;
-use crate::terminal::ShellLaunchData;
 use crate::test_util::assert_eventually;
 use crate::test_util::settings::initialize_settings_for_tests;
 use crate::workspace::ActiveSession;
@@ -797,10 +796,10 @@ fn test_run_command_from_text_selection() {
                 .render_state()
                 .clone();
             ctx.subscribe_to_model(&render_state, move |_, event, _ctx| {
-                if let RenderEvent::LayoutUpdated = event {
-                    if let Some(tx) = tx.take() {
-                        tx.send(()).unwrap();
-                    }
+                if let RenderEvent::LayoutUpdated = event
+                    && let Some(tx) = tx.take()
+                {
+                    tx.send(()).unwrap();
                 }
             });
         });

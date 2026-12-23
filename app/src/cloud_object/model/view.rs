@@ -2,19 +2,21 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use chrono::{Duration, Utc};
+use cloud_object_models::CloudFolder;
+use cloud_objects::drive::sharing::SharingAccessLevel;
+use cloud_objects::ids::{ObjectUid, SyncId};
+use warp_core::safe_info;
 use warp_graphql::scalars::time::ServerTimestamp;
+use warp_server_auth::auth_state::AuthStateProvider;
+use warp_server_auth::user_uid::UserUid;
 use warpui::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity};
 
 use super::persistence::{CloudModel, CloudModelEvent};
-use crate::auth::{AuthStateProvider, UserUid};
 use crate::cloud_object::{CloudObject, CloudObjectLocation, Space};
-use crate::drive::folders::CloudFolder;
-use crate::drive::sharing::{ContentEditability, SharingAccessLevel};
-use crate::safe_info;
+use crate::drive::sharing::ContentEditability;
 use crate::server::cloud_objects::update_manager::{
     ObjectOperation, OperationSuccessType, UpdateManager, UpdateManagerEvent,
 };
-use crate::server::ids::{ObjectUid, SyncId};
 use crate::workspaces::user_profiles::UserProfiles;
 
 pub const EDITOR_TIMEOUT_DURATION_MINUTES: i64 = 15;
@@ -195,10 +197,9 @@ impl CloudViewModel {
                 // by forcing edit access if they created the object.
                 if let (Some(creator_uid), Some(user_uid)) =
                     (object.metadata().creator_uid.clone(), user_uid)
+                    && creator_uid == user_uid.as_string()
                 {
-                    if creator_uid == user_uid.as_string() {
-                        access_level = access_level.max(SharingAccessLevel::Edit);
-                    }
+                    access_level = access_level.max(SharingAccessLevel::Edit);
                 }
 
                 access_level
@@ -269,7 +270,7 @@ impl CloudViewModel {
         let folder: Option<&CloudFolder> = object.into();
         match folder {
             // For non-folder objects, always use the object's own timestamp.
-            None => object.metadata().revision.clone().map(Into::into),
+            None => object.metadata().revision.map(Into::into),
             Some(folder) => self
                 .folder_timestamp_cache
                 // Skip the cache if it's already mutably borrowed. This should not happen in practice,
@@ -289,13 +290,13 @@ impl CloudViewModel {
                         .max();
                     // The `Ord` implementation of `Option` always considers `None` less than
                     // `Some`.
-                    let folder_timestamp = folder.metadata().revision.clone().map(Into::into);
+                    let folder_timestamp = folder.metadata().revision.map(Into::into);
                     let timestamp = max_child_timestamp.max(folder_timestamp);
 
-                    if let Some(timestamp) = timestamp {
-                        if let Ok(mut cache) = self.folder_timestamp_cache.try_borrow_mut() {
-                            cache.insert(folder.id, timestamp);
-                        }
+                    if let Some(timestamp) = timestamp
+                        && let Ok(mut cache) = self.folder_timestamp_cache.try_borrow_mut()
+                    {
+                        cache.insert(folder.id, timestamp);
                     }
 
                     timestamp
@@ -354,16 +355,17 @@ impl CloudViewModel {
                 }
             }
             CloudModelEvent::ObjectDeleted { folder_id, .. } => {
-                if let Some(folder_id) = folder_id {
-                    if self.invalidate_folder_timestamps(folder_id, CloudModel::as_ref(ctx)) {
-                        ctx.emit(CloudViewModelEvent::SortTimestampsChanged);
-                    }
+                if let Some(folder_id) = folder_id
+                    && self.invalidate_folder_timestamps(folder_id, CloudModel::as_ref(ctx))
+                {
+                    ctx.emit(CloudViewModelEvent::SortTimestampsChanged);
                 }
             }
             CloudModelEvent::NotebookEditorChangedFromServer { .. }
             | CloudModelEvent::ObjectForceExpanded { .. }
             | CloudModelEvent::ObjectSynced { .. }
-            | CloudModelEvent::InitialLoadCompleted => (),
+            | CloudModelEvent::InitialLoadCompleted
+            | CloudModelEvent::EnvironmentLastTaskRunTimestampsUpdated => (),
         }
     }
 
@@ -386,11 +388,11 @@ impl CloudViewModel {
             // If a folder was created, remove the cache entry tied to its client ID.
             // TODO @ianhodge: Update the way we do this check once we remove the generic
             let server_id = &result.server_id.expect("Expect server id on success");
-            if cloud_model.get_folder_by_uid(&server_id.uid()).is_some() {
-                if let Some(client_id) = result.client_id {
-                    let sync_id = SyncId::ClientId(client_id);
-                    self.folder_timestamp_cache.borrow_mut().remove(&sync_id);
-                }
+            if cloud_model.get_folder_by_uid(&server_id.uid()).is_some()
+                && let Some(client_id) = result.client_id
+            {
+                let sync_id = SyncId::ClientId(client_id);
+                self.folder_timestamp_cache.borrow_mut().remove(&sync_id);
             }
 
             // For any new object, we need to recalculate its ancestors' timestamp with their
@@ -398,10 +400,9 @@ impl CloudViewModel {
             if let Some(parent_id) = cloud_model
                 .get_by_uid(&server_id.uid())
                 .and_then(|object| object.metadata().folder_id)
+                && self.invalidate_folder_timestamps(&parent_id, cloud_model)
             {
-                if self.invalidate_folder_timestamps(&parent_id, cloud_model) {
-                    ctx.emit(CloudViewModelEvent::SortTimestampsChanged);
-                }
+                ctx.emit(CloudViewModelEvent::SortTimestampsChanged);
             }
         }
     }

@@ -3,6 +3,8 @@ use std::time::Duration;
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
 use uuid::Uuid;
+use warp_core::ui::appearance::Appearance;
+use warpui::r#async::{SpawnedFutureHandle, Timer};
 use warpui::elements::{
     ChildAnchor, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, DispatchEventResult,
     DropShadow, EventHandler, Expanded, Flex, Hoverable, Icon, MouseStateHandle, OffsetPositioning,
@@ -10,14 +12,12 @@ use warpui::elements::{
     SavePosition, Stack,
 };
 use warpui::keymap::Keystroke;
-use warpui::r#async::{SpawnedFutureHandle, Timer};
 use warpui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
 use warpui::{
     AppContext, Element, Entity, EntityId, SingletonEntity, TypedActionView, View, ViewContext,
     WindowId,
 };
 
-use crate::appearance::Appearance;
 use crate::settings_view::keybindings::{KeybindingChangedEvent, KeybindingChangedNotifier};
 use crate::terminal::view::TerminalAction;
 use crate::util::bindings::keybinding_name_to_keystroke;
@@ -111,10 +111,10 @@ impl AgentToastStack {
 
     /// Cancel the dismissal timeout for a toast
     pub fn cancel_dismissal_timeout(&mut self, uuid: &Uuid) {
-        if let Some(toast_data) = self.toasts.iter_mut().find(|toast| toast.uuid == *uuid) {
-            if let Some(abort_handle) = toast_data.abort_handle.take() {
-                abort_handle.abort();
-            }
+        if let Some(toast_data) = self.toasts.iter_mut().find(|toast| toast.uuid == *uuid)
+            && let Some(abort_handle) = toast_data.abort_handle.take()
+        {
+            abort_handle.abort();
         }
     }
 
@@ -223,14 +223,14 @@ impl TypedActionView for AgentToastStack {
                 {
                     ctx.windows().show_window_and_focus_app(window_id);
 
-                    if let Some(workspaces) = ctx.views_of_type::<Workspace>(window_id) {
-                        if let Some(handle) = workspaces.first() {
-                            ctx.dispatch_typed_action_for_view(
-                                window_id,
-                                handle.id(),
-                                &WorkspaceAction::ActivateTab(tab_id),
-                            );
-                        }
+                    if let Some(workspaces) = ctx.views_of_type::<Workspace>(window_id)
+                        && let Some(handle) = workspaces.first()
+                    {
+                        ctx.dispatch_typed_action_for_view(
+                            window_id,
+                            handle.id(),
+                            &WorkspaceAction::ActivateTab(tab_id),
+                        );
                     }
                     ctx.dispatch_typed_action_for_view(
                         window_id,
@@ -431,15 +431,14 @@ impl AgentToast {
         appearance: &Appearance,
         keystroke: Keystroke,
     ) -> Box<dyn Element> {
+        use warp_core::ui::theme::color::internal_colors;
         use warpui::ui_components::keyboard_shortcut::KeyboardShortcut;
-
-        use crate::ui_components::blended_colors;
 
         let theme = appearance.theme();
 
         let keybinding_style = UiComponentStyles {
             font_family_id: Some(appearance.monospace_font_family()),
-            font_color: Some(blended_colors::text_main(theme, theme.surface_2())),
+            font_color: Some(internal_colors::text_main(theme, theme.surface_2())),
             font_size: Some(appearance.ui_font_size()),
             background: Some(theme.surface_2().into()),
             border_radius: Some(CornerRadius::with_all(Radius::Pixels(3.0))),

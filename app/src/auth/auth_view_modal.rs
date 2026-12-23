@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
 use url::Url;
-use warp_core::errors::ErrorExt;
-use warp_core::features::FeatureFlag;
+use warp_core::ui::appearance::Appearance;
 use warp_core::{safe_anyhow, safe_error};
+use warp_errors::{ErrorExt, report_error};
+use warp_features::FeatureFlag;
+use warp_server_auth::credentials::RefreshToken;
+use warp_server_auth::user_uid::UserUid;
+use warp_server_client::auth::UserAuthenticationError;
 use warpui::actions::StandardAction;
 use warpui::elements::{
     ChildAnchor, ChildView, Container, Fill, HighlightedHyperlink, MouseStateHandle,
@@ -20,15 +24,11 @@ use warpui::{
 };
 
 use super::auth_manager::{AuthManager, AuthManagerEvent};
-use super::auth_view_body::{AuthStep, AuthViewBodyEvent};
-use super::credentials::RefreshToken;
+use super::auth_view_body::{AuthStep, AuthViewBodyAction, AuthViewBodyEvent};
 use super::login_failure_notification::{self, LoginFailureReason};
-use super::UserUid;
-use crate::appearance::Appearance;
 use crate::auth::auth_view_body::AuthViewBody;
 use crate::modal::Modal;
 use crate::root_view::unthemed_window_border;
-use crate::server::server_api::auth::UserAuthenticationError;
 use crate::util::bindings::CustomAction;
 
 pub fn init(app: &mut AppContext) {
@@ -215,6 +215,12 @@ impl AuthView {
         self.set_auth_step(ctx, AuthStep::BrowserOpen);
     }
 
+    pub fn start_sign_in(&mut self, ctx: &mut ViewContext<Self>) {
+        self.update_auth_body(ctx, |body, ctx| {
+            body.handle_action(&AuthViewBodyAction::Login, ctx);
+        });
+    }
+
     fn focus(&self, ctx: &mut ViewContext<Self>) {
         ctx.focus(&self.auth_screen_modal);
         ctx.notify();
@@ -289,7 +295,7 @@ impl AuthView {
             }
             AuthManagerEvent::AuthFailed(err) => {
                 if err.is_actionable() {
-                    log::error!("Failed to log in user: {err:#}");
+                    report_error!(err);
                 }
 
                 if let UserAuthenticationError::InvalidStateParameter = err {

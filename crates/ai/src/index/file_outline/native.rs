@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use arborium::tree_sitter::{Parser, Query, QueryCursor, Tree};
@@ -8,18 +9,19 @@ use futures::channel::oneshot;
 use ignore::gitignore::Gitignore;
 use itertools::Itertools;
 use rayon::prelude::*;
-use repo_metadata::entry::{is_file_parsable, BudgetExceededBehavior, IgnoredPathStrategy};
-use repo_metadata::RepositoryUpdate;
+use repo_metadata::entry::{BudgetExceededBehavior, IgnoredPathStrategy, is_file_parsable};
+use repo_metadata::{Entry, FileId, FileMetadata, RepositoryUpdate};
 use streaming_iterator::StreamingIterator;
 use syntax_tree::TextSlice;
+use warp_errors::report_error;
 use warp_util::standardized_path::StandardizedPath;
 
+use crate::index::THREADPOOL;
 use crate::index::file_outline::{FileOutline, Outline, Symbol};
-use crate::index::{Entry, FileId, FileMetadata, THREADPOOL};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "local_fs")] {
-        use crate::index::matches_gitignores;
+        use repo_metadata::matches_gitignores;
     }
 }
 
@@ -35,13 +37,13 @@ pub async fn build_outline(
     // Add global gitignore, if it exists
     let (global_gitignore, _) = Gitignore::global();
     if !global_gitignore.is_empty() {
-        gitignores.push(global_gitignore);
+        gitignores.push(Arc::new(global_gitignore));
     }
 
     let gitignore_path = path.join(".gitignore");
     if gitignore_path.exists() {
         let (gitignore, _) = Gitignore::new(gitignore_path);
-        gitignores.push(gitignore);
+        gitignores.push(Arc::new(gitignore));
     }
 
     // First traverse the repo path to retrieve all files we want to parse.
@@ -56,7 +58,8 @@ pub async fn build_outline(
         0,
         &IgnoredPathStrategy::Exclude, // override_ignore_for_files
         BudgetExceededBehavior::StopAndLazyLoad,
-    )?;
+    )
+    .await?;
 
     let (sender, receiver) = oneshot::channel();
 
@@ -79,8 +82,11 @@ pub async fn build_outline(
                 .collect::<HashMap<_, _>>()
         });
 
-        if let Err(e) = sender.send(result) {
-            log::error!("Could not send result of outline generation to background thread. {e:?}")
+        if sender.send(result).is_err() {
+            report_error!(
+                anyhow!("Could not send result of outline generation to background thread"),
+                warp_errors::ReportErrorLogMode::OncePerRun
+            );
         }
     });
 
@@ -122,7 +128,7 @@ impl Outline {
         // Extract paths from TargetFile for addition, filtering out gitignored files
         for target_file in added
             .into_iter()
-            .chain(modified.into_iter())
+            .chain(modified)
             .chain(moved.keys().cloned())
             .filter(|target_file| !target_file.is_ignored)
         {
@@ -193,7 +199,7 @@ impl Outline {
                 None
             }
             Entry::File(_) => {
-                log::error!("File tree root shouldn't be a file node");
+                report_error!("File tree root shouldn't be a file node");
                 None
             }
         }

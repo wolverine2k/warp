@@ -1,10 +1,12 @@
-use ai::agent::action_result::{AskUserQuestionAnswerItem, AskUserQuestionResult};
-use futures::future::BoxFuture;
+use ai::agent::action::AIAgentActionType;
+use ai::agent::action_result::{
+    AIAgentActionResultType, AskUserQuestionAnswerItem, AskUserQuestionResult,
+};
 use futures::FutureExt;
+use futures::future::BoxFuture;
 use warpui::{Entity, EntityId, ModelContext, SingletonEntity};
 
 use super::{ActionExecution, AnyActionExecution, ExecuteActionInput, PreprocessActionInput};
-use crate::ai::agent::{AIAgentActionResultType, AIAgentActionType};
 use crate::ai::blocklist::BlocklistAIPermissions;
 
 pub enum AskUserQuestionDecision {
@@ -44,7 +46,7 @@ impl AskUserQuestionExecutor {
         &mut self,
         input: ExecuteActionInput,
         ctx: &mut ModelContext<Self>,
-    ) -> impl Into<AnyActionExecution> {
+    ) -> impl Into<AnyActionExecution> + use<> {
         let questions = match &input.action.action {
             AIAgentActionType::AskUserQuestion { questions } => questions,
             _ => {

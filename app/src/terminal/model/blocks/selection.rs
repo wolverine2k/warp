@@ -4,9 +4,12 @@ use std::mem;
 use std::ops::RangeInclusive;
 
 use sum_tree::SeekBias;
-use vec1::{vec1, Vec1};
+use vec1::{Vec1, vec1};
 use warp_core::semantic_selection::SemanticSelection;
+use warp_terminal::model::BlockIndex;
 use warp_terminal::model::grid::CellType;
+use warp_terminal::model::index::{Direction, Point, Side};
+use warp_terminal::model::selection::{ExpandedSelectionRange, Selection, SelectionDirection};
 use warpui::text::{IsRect, SelectionType};
 use warpui::units::{IntoLines as _, Lines};
 use warpui::{AppContext, EntityId, ViewAsRef as _};
@@ -14,16 +17,14 @@ use warpui::{AppContext, EntityId, ViewAsRef as _};
 use super::{
     BlockHeight, BlockHeightItem, BlockHeightSummary, BlockList, BlockListPoint, RichContentItem,
 };
-use crate::ai::blocklist::block::PendingUserQueryBlock;
 use crate::ai::blocklist::AIBlock;
+use crate::ai::blocklist::block::PendingUserQueryBlock;
 use crate::env_vars::env_var_collection_block::EnvVarCollectionBlock;
+use crate::terminal::GridType;
 use crate::terminal::event::Event as TerminalEvent;
 use crate::terminal::model::block::BlockSection;
-use crate::terminal::model::index::{Direction, Point, Side};
-use crate::terminal::model::selection::{ExpandedSelectionRange, Selection, SelectionDirection};
-use crate::terminal::model::terminal_model::{BlockIndex, WithinBlock};
+use crate::terminal::model::terminal_model::WithinBlock;
 use crate::terminal::warpify::success_block::WarpifySuccessBlock;
-use crate::terminal::GridType;
 
 /// A selection that can span multiple blocks (and thus grids). Here row is the number of lines from
 /// the top of all blocks.
@@ -478,40 +479,38 @@ impl BlockList {
     ) -> Option<BlockListPoint> {
         let tail = match self.expand_selection(semantic_selection, inverted_blocklist) {
             Some(selection) => selection.tail().within_grid_point,
-            None => match self.selection.take() {
-                None => return None,
-                Some(mut selection) => {
-                    // In this case, there's an underlying selection that spans an empty range
-                    // and has no rendering.
-                    //
-                    // The selection is in one of two formats:
-                    // (row: x, col: y, side: R) --> (row: x, col: y + 1, side: L)
-                    // (row: x, col: y + 1, side: L) --> (row: x, col: y, side: R)
-                    // And we should update the selection to this:
-                    // (row: x, col: y, side: R) --> (row: x, col: y, side: L)
-                    let start_anchor = selection.start_anchor().point;
+            None => {
+                let mut selection = self.selection.take()?;
+                // In this case, there's an underlying selection that spans an empty range
+                // and has no rendering.
+                //
+                // The selection is in one of two formats:
+                // (row: x, col: y, side: R) --> (row: x, col: y + 1, side: L)
+                // (row: x, col: y + 1, side: L) --> (row: x, col: y, side: R)
+                // And we should update the selection to this:
+                // (row: x, col: y, side: R) --> (row: x, col: y, side: L)
+                let start_anchor = selection.start_anchor().point;
 
-                    selection.tail.point = start_anchor;
-                    selection.tail.side = Side::Left;
-                    selection.head.point = start_anchor;
-                    selection.head.side = Side::Right;
-                    self.set_selection(selection);
-                    return Some(start_anchor);
-                }
-            },
+                selection.tail.point = start_anchor;
+                selection.tail.side = Side::Left;
+                selection.head.point = start_anchor;
+                selection.head.side = Side::Right;
+                self.set_selection(selection);
+                return Some(start_anchor);
+            }
         };
 
         let mut selection = self.selection.take()?;
 
         let tail_point = tail.get();
-        let grid = match self.block_at(tail.block_index) {
-            None => return None,
-            Some(block) => match tail.grid {
+        let grid = {
+            let block = self.block_at(tail.block_index)?;
+            match tail.grid {
                 GridType::Prompt => block.prompt_grid(),
                 GridType::PromptAndCommand => block.prompt_and_command_grid(),
                 GridType::Rprompt => block.rprompt_grid(),
                 GridType::Output => block.output_grid(),
-            },
+            }
         };
 
         // There are two cases:
@@ -559,40 +558,38 @@ impl BlockList {
     ) -> Option<BlockListPoint> {
         let tail = match self.expand_selection(semantic_selection, inverted_blocklist) {
             Some(selection) => selection.tail().within_grid_point,
-            None => match self.selection.take() {
-                None => return None,
-                Some(mut selection) => {
-                    // In this case, there's an underlying selection that spans an empty range
-                    // and has no rendering.
-                    //
-                    // The selection is in one of two formats:
-                    // (row: x, col: y, side: R) --> (row: x, col: y + 1, side: L)
-                    // (row: x, col: y + 1, side: L) --> (row: x, col: y, side: R)
-                    // And we should update the selection to this:
-                    // (row: x, col: y + 1, side: L) --> (row: x, col: y + 1, side: R)
-                    let end_anchor = selection.end_anchor().point;
+            None => {
+                let mut selection = self.selection.take()?;
+                // In this case, there's an underlying selection that spans an empty range
+                // and has no rendering.
+                //
+                // The selection is in one of two formats:
+                // (row: x, col: y, side: R) --> (row: x, col: y + 1, side: L)
+                // (row: x, col: y + 1, side: L) --> (row: x, col: y, side: R)
+                // And we should update the selection to this:
+                // (row: x, col: y + 1, side: L) --> (row: x, col: y + 1, side: R)
+                let end_anchor = selection.end_anchor().point;
 
-                    selection.head.point = end_anchor;
-                    selection.head.side = Side::Left;
-                    selection.tail.point = end_anchor;
-                    selection.tail.side = Side::Right;
-                    self.set_selection(selection);
-                    return Some(end_anchor);
-                }
-            },
+                selection.head.point = end_anchor;
+                selection.head.side = Side::Left;
+                selection.tail.point = end_anchor;
+                selection.tail.side = Side::Right;
+                self.set_selection(selection);
+                return Some(end_anchor);
+            }
         };
 
         let mut selection = self.selection.take()?;
 
         let tail_point = tail.get();
-        let grid = match self.block_at(tail.block_index) {
-            None => return None,
-            Some(block) => match tail.grid {
+        let grid = {
+            let block = self.block_at(tail.block_index)?;
+            match tail.grid {
                 GridType::Prompt => block.prompt_grid(),
                 GridType::PromptAndCommand => block.prompt_and_command_grid(),
                 GridType::Rprompt => block.rprompt_grid(),
                 GridType::Output => block.output_grid(),
-            },
+            }
         };
         let num_rows_in_grid = grid.len_displayed();
 
@@ -639,15 +636,13 @@ impl BlockList {
         semantic_selection: &SemanticSelection,
         inverted_blocklist: bool,
     ) -> Option<BlockListPoint> {
-        let (mut head, mut tail) =
-            match self.expand_selection(semantic_selection, inverted_blocklist) {
-                Some(selection) => (
-                    selection.head().within_grid_point,
-                    selection.tail().within_grid_point,
-                ),
-                // select-up and select-down do nothing when there's no rendered selection.
-                None => return None,
-            };
+        let (mut head, mut tail) = {
+            let selection = self.expand_selection(semantic_selection, inverted_blocklist)?;
+            (
+                selection.head().within_grid_point,
+                selection.tail().within_grid_point,
+            )
+        };
 
         let mut selection = self.selection.take()?;
 
@@ -663,14 +658,14 @@ impl BlockList {
         }
 
         let tail_point = tail.get();
-        let grid = match self.block_at(tail.block_index) {
-            None => return None,
-            Some(block) => match tail.grid {
+        let grid = {
+            let block = self.block_at(tail.block_index)?;
+            match tail.grid {
                 GridType::Prompt => block.prompt_grid(),
                 GridType::PromptAndCommand => block.prompt_and_command_grid(),
                 GridType::Rprompt => block.rprompt_grid(),
                 GridType::Output => block.output_grid(),
-            },
+            }
         };
 
         // There are two cases:
@@ -719,15 +714,13 @@ impl BlockList {
         semantic_selection: &SemanticSelection,
         inverted_blocklist: bool,
     ) -> Option<BlockListPoint> {
-        let (mut head, mut tail) =
-            match self.expand_selection(semantic_selection, inverted_blocklist) {
-                Some(selection) => (
-                    selection.head().within_grid_point,
-                    selection.tail().within_grid_point,
-                ),
-                // select-up and select-down do nothing when there's no rendered selection.
-                None => return None,
-            };
+        let (mut head, mut tail) = {
+            let selection = self.expand_selection(semantic_selection, inverted_blocklist)?;
+            (
+                selection.head().within_grid_point,
+                selection.tail().within_grid_point,
+            )
+        };
 
         let mut selection = self.selection.take()?;
 
@@ -766,14 +759,14 @@ impl BlockList {
         inverted_blocklist: bool,
     ) -> Option<(WithinBlock<Point>, bool)> {
         let tail_point = tail.get();
-        let grid = match self.block_at(tail.block_index) {
-            None => return None,
-            Some(block) => match tail.grid {
+        let grid = {
+            let block = self.block_at(tail.block_index)?;
+            match tail.grid {
                 GridType::Prompt => block.prompt_grid(),
                 GridType::PromptAndCommand => block.prompt_and_command_grid(),
                 GridType::Rprompt => block.rprompt_grid(),
                 GridType::Output => block.output_grid(),
-            },
+            }
         };
         let num_rows_in_grid = grid.len_displayed();
         let mut is_at_bottom = false;
@@ -867,7 +860,7 @@ impl BlockList {
         self.selection = None;
         self.rich_content_selections.clear();
         self.event_proxy
-            .send_terminal_event(TerminalEvent::TextSelectionChanged);
+            .send_app_event(TerminalEvent::TextSelectionChanged);
     }
 
     /// Records that the given rich content (AI) block view currently has an
@@ -893,7 +886,7 @@ impl BlockList {
         }
         self.rich_content_selections = vec![view_id];
         self.event_proxy
-            .send_terminal_event(TerminalEvent::TextSelectionChanged);
+            .send_app_event(TerminalEvent::TextSelectionChanged);
     }
 
     /// Clears the tracked text selection for the given rich content (AI) block
@@ -906,7 +899,7 @@ impl BlockList {
         {
             self.rich_content_selections.remove(position);
             self.event_proxy
-                .send_terminal_event(TerminalEvent::TextSelectionChanged);
+                .send_app_event(TerminalEvent::TextSelectionChanged);
         }
     }
 
@@ -951,7 +944,7 @@ impl BlockList {
                 selection_start_cursor.seek(&BlockHeight::from(top_row), SeekBias::Right);
 
                 // Loop over each block, adding their contents to the output.
-                let agent_view_state = self.agent_view_state();
+                let transcript_scope = self.transcript_scope();
                 while bottom_row >= selection_start_cursor.start().height {
                     let Some(item) = selection_start_cursor.item() else {
                         // We reached the end of the block list.
@@ -963,7 +956,7 @@ impl BlockList {
                             let block_index = selection_start_cursor.start().block_count.into();
                             if let Some(command_block) = self.block_at(block_index) {
                                 // Don't copy hidden or empty blocks.
-                                if command_block.is_empty(agent_view_state) {
+                                if command_block.is_empty(transcript_scope) {
                                     selection_start_cursor.next();
                                     continue;
                                 }
@@ -997,16 +990,13 @@ impl BlockList {
                                 selected_texts.push(selected_text);
                             }
 
-                            if let Some(active_window_id) = app.windows().active_window() {
-                                if let Some(ssh_block) = app
+                            if let Some(active_window_id) = app.windows().active_window()
+                                && let Some(ssh_block) = app
                                     .view_with_id::<WarpifySuccessBlock>(active_window_id, *view_id)
-                                {
-                                    let warpify_success_block = app.view(&ssh_block);
-                                    if let Some(selected_text) =
-                                        warpify_success_block.selected_text()
-                                    {
-                                        selected_texts.push(selected_text);
-                                    }
+                            {
+                                let warpify_success_block = app.view(&ssh_block);
+                                if let Some(selected_text) = warpify_success_block.selected_text() {
+                                    selected_texts.push(selected_text);
                                 }
                             }
                         }
@@ -1205,43 +1195,43 @@ impl BlockList {
             if start > end {
                 mem::swap(&mut start, &mut end);
             }
-            if start.in_same_block_and_grid(&active_block_location) {
-                if let Some(selection) = self.selection.as_mut() {
-                    // If the start of the selection is at the first row of the grid, clamp the
-                    // selection to the first point in the grid so that that a previous grid
-                    // (which wasn't previously selected) is not selected.
-                    if start.get().row == 0 {
-                        selection.start_anchor().point.column = 0;
-                    } else {
-                        selection.start_anchor().point.row = max(
-                            selection.start_anchor().point.row - 1.into_lines(),
-                            Lines::zero(),
-                        );
-                    }
+            if start.in_same_block_and_grid(&active_block_location)
+                && let Some(selection) = self.selection.as_mut()
+            {
+                // If the start of the selection is at the first row of the grid, clamp the
+                // selection to the first point in the grid so that that a previous grid
+                // (which wasn't previously selected) is not selected.
+                if start.get().row == 0 {
+                    selection.start_anchor().point.column = 0;
+                } else {
+                    selection.start_anchor().point.row = max(
+                        selection.start_anchor().point.row - 1.into_lines(),
+                        Lines::zero(),
+                    );
                 }
             }
 
-            if end.in_same_block_and_grid(&active_block_location) {
-                if let Some(mut selection) = self.selection.take() {
-                    selection.end_anchor().point.row = max(
-                        selection.end_anchor().point.row - 1.into_lines(),
-                        Lines::zero(),
-                    );
+            if end.in_same_block_and_grid(&active_block_location)
+                && let Some(mut selection) = self.selection.take()
+            {
+                selection.end_anchor().point.row = max(
+                    selection.end_anchor().point.row - 1.into_lines(),
+                    Lines::zero(),
+                );
 
-                    // If the selection is at the first row in the grid, clear the selection if
-                    // the start was already truncated by linefeed (since the selection contents
-                    // have been truncated away entirely). If the start was not truncated by
-                    // linefeed already, this means the start is in a prior block, so the set
-                    // the end of the selection to be at the last column of the previous block
-                    // grid.
-                    if end.get().row == 0 {
-                        if !start.in_same_block_and_grid(&end) {
-                            selection.end_anchor().point.column = self.size.columns() - 1;
-                            self.set_selection(selection);
-                        }
-                    } else {
+                // If the selection is at the first row in the grid, clear the selection if
+                // the start was already truncated by linefeed (since the selection contents
+                // have been truncated away entirely). If the start was not truncated by
+                // linefeed already, this means the start is in a prior block, so the set
+                // the end of the selection to be at the last column of the previous block
+                // grid.
+                if end.get().row == 0 {
+                    if !start.in_same_block_and_grid(&end) {
+                        selection.end_anchor().point.column = self.size.columns() - 1;
                         self.set_selection(selection);
                     }
+                } else {
+                    self.set_selection(selection);
                 }
             }
         }
@@ -1250,7 +1240,7 @@ impl BlockList {
     fn set_selection(&mut self, value: BlockListSelection) {
         self.selection = Some(value);
         self.event_proxy
-            .send_terminal_event(TerminalEvent::TextSelectionChanged);
+            .send_app_event(TerminalEvent::TextSelectionChanged);
     }
 
     /// Return the list of corresponding rich content block view ids contained in the active
@@ -1338,15 +1328,13 @@ impl BlockList {
                         selection.set_smart_select_side(Direction::Left);
                     }
                     if let Some(smart_select_override) = &block_list_selection.smart_select_override
+                        && start_grid_point.in_same_block_and_grid(smart_select_override.start())
+                        && start_grid_point.in_same_block_and_grid(smart_select_override.end())
                     {
-                        if start_grid_point.in_same_block_and_grid(smart_select_override.start())
-                            && start_grid_point.in_same_block_and_grid(smart_select_override.end())
-                        {
-                            selection.set_smart_select_override(
-                                *smart_select_override.start().get()
-                                    ..=*smart_select_override.end().get(),
-                            );
-                        }
+                        selection.set_smart_select_override(
+                            *smart_select_override.start().get()
+                                ..=*smart_select_override.end().get(),
+                        );
                     }
                     selection.update(*end_grid_point.get(), end.side);
 
@@ -1375,15 +1363,13 @@ impl BlockList {
 
                         if let Some(smart_select_override) =
                             &block_list_selection.smart_select_override
-                        {
-                            if start_grid_point
+                            && start_grid_point
                                 .in_same_block_and_grid(smart_select_override.start())
-                            {
-                                selection.set_smart_select_override(
-                                    *smart_select_override.start().get()
-                                        ..=*smart_select_override.end().get(),
-                                );
-                            }
+                        {
+                            selection.set_smart_select_override(
+                                *smart_select_override.start().get()
+                                    ..=*smart_select_override.end().get(),
+                            );
                         }
 
                         let grid = self.grid_at_location(&start_grid_point);
@@ -1417,13 +1403,12 @@ impl BlockList {
 
                         if let Some(smart_select_override) =
                             &block_list_selection.smart_select_override
+                            && end_grid_point.in_same_block_and_grid(smart_select_override.end())
                         {
-                            if end_grid_point.in_same_block_and_grid(smart_select_override.end()) {
-                                selection.set_smart_select_override(
-                                    *smart_select_override.start().get()
-                                        ..=*smart_select_override.end().get(),
-                                );
-                            }
+                            selection.set_smart_select_override(
+                                *smart_select_override.start().get()
+                                    ..=*smart_select_override.end().get(),
+                            );
                         }
 
                         let grid = self.grid_at_location(&end_grid_point);

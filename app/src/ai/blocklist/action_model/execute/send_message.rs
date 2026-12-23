@@ -1,31 +1,30 @@
 #[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
+use ai::agent::action::AIAgentActionType;
+use ai::agent::action_result::{AIAgentActionResultType, SendMessageToAgentResult};
+use ai_types::{AIConversationId, AmbientAgentTaskId};
 #[cfg(not(target_family = "wasm"))]
 use anyhow::anyhow;
+use futures::FutureExt;
 use futures::future::BoxFuture;
 #[cfg(not(target_family = "wasm"))]
 use futures::future::Either;
-use futures::FutureExt;
 use warp_core::send_telemetry_from_ctx;
 #[cfg(not(target_family = "wasm"))]
 use warpui::r#async::Timer;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use super::{ActionExecution, AnyActionExecution, ExecuteActionInput, PreprocessActionInput};
-use crate::ai::agent::conversation::AIConversationId;
-use crate::ai::agent::{
-    AIAgentAction, AIAgentActionResultType, AIAgentActionType, SendMessageToAgentResult,
-};
-use crate::ai::ambient_agents::AmbientAgentTaskId;
+use crate::ai::agent::AIAgentAction;
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
 use crate::ai::blocklist::telemetry::{
     BlocklistOrchestrationTelemetryEvent, TeamAgentCommunicationFailedEvent,
     TeamAgentCommunicationFailureReason, TeamAgentCommunicationKind,
     TeamAgentCommunicationTransport, TeamAgentOrchestrationVersion,
 };
-use crate::server::server_api::ai::{SendAgentMessageRequest, SendAgentMessageResponse};
 use crate::server::server_api::ServerApiProvider;
+use crate::server::server_api::ai::{SendAgentMessageRequest, SendAgentMessageResponse};
 
 #[cfg(not(target_family = "wasm"))]
 const SEND_AGENT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -147,6 +146,7 @@ impl SendMessageToAgentExecutor {
                     addresses,
                     subject,
                     message,
+                    delegated_github_coauthor_user_uid,
                 },
             ..
         } = input.action
@@ -172,6 +172,7 @@ impl SendMessageToAgentExecutor {
             "Sending orchestration message: conversation_id={conversation_id:?} resolution={task_resolution:?} sender_run_id={log_sender_run_id:?} task_id={log_task_id:?} target_agent_ids={log_addresses:?} subject={log_subject:?} body_len={log_body_len}"
         );
         let request = SendAgentMessageRequest {
+            delegated_github_coauthor_user_uid: delegated_github_coauthor_user_uid.clone(),
             to: addresses,
             subject,
             body: message_body,

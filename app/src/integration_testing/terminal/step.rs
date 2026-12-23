@@ -1,16 +1,18 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use warp_terminal::model::BlockIndex;
+use warp_terminal::shell::ShellType;
 use warpui::integration::{AssertionOutcome, TestStep};
-use warpui::{async_assert, Event, SingletonEntity};
+use warpui::{Event, SingletonEntity, async_assert};
 
-use super::util::{current_shell_starter_and_version, nonce, ExpectedExitStatus, ExpectedOutput};
+use super::util::{ExpectedExitStatus, ExpectedOutput, current_shell_starter_and_version, nonce};
 use super::{
-    assert_active_block_output_for_single_terminal_in_tab, assert_active_block_received_precmd,
-    assert_alt_grid_active, assert_command_executed,
+    PYTHON_PROMPT_READY, assert_active_block_output_for_single_terminal_in_tab,
+    assert_active_block_received_precmd, assert_alt_grid_active, assert_command_executed,
     assert_long_running_block_executing_for_single_terminal_in_tab, assert_terminal_bootstrapped,
-    validate_block_output, PYTHON_PROMPT_READY,
+    validate_block_output,
 };
 use crate::cmd_or_ctrl_shift;
 use crate::integration_testing::block::assert_num_blocks_in_model;
@@ -28,8 +30,6 @@ use crate::integration_testing::view_getters::{
 };
 use crate::settings::PrivacySettings;
 use crate::terminal::input::InputSuggestionsMode;
-use crate::terminal::model::terminal_model::BlockIndex;
-use crate::terminal::shell::ShellType;
 
 pub fn wait_until_bootstrapped_single_pane_for_tab(tab_index: usize) -> TestStep {
     wait_until_bootstrapped_pane(tab_index, 0)
@@ -76,7 +76,7 @@ pub fn open_context_menu_for_selected_block() -> Vec<TestStep> {
 /// with results.
 pub fn run_completer(tab_index: usize, input_text: impl Into<String>) -> TestStep {
     let input_text = input_text.into();
-    new_step_with_default_assertions(&format!("Type {} and hit tab", &input_text))
+    new_step_with_default_assertions(&format!("Type {input_text} and hit tab"))
         .with_typed_characters(&[&input_text])
         .with_keystrokes(&["tab"])
         .set_timeout(Duration::from_secs(2))

@@ -1,8 +1,8 @@
+use ::settings::macros::define_settings_group;
+use ::settings::{SupportedPlatforms, SyncToCloud};
 use enum_iterator::Sequence;
 use serde::{Deserialize, Serialize};
 use warp_core::channel::{Channel, ChannelState};
-use warp_core::settings::macros::define_settings_group;
-use warp_core::settings::{SupportedPlatforms, SyncToCloud};
 
 /// The app icon to use (mac-only).
 ///
@@ -127,6 +127,7 @@ define_settings_group!(AppIconSettings, settings: [
         default: AppIcon::Default,
         supported_platforms: SupportedPlatforms::MAC,
         sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
         private: false,
         storage_key: "AppIcon",
         toml_path: "appearance.icon.app_icon",
@@ -137,6 +138,7 @@ define_settings_group!(AppIconSettings, settings: [
         default: true,
         supported_platforms: SupportedPlatforms::MAC,
         sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
         private: false,
         storage_key: "ShowDockIcon",
         toml_path: "appearance.icon.show_dock_icon",

@@ -22,7 +22,10 @@ fn sample(id: &str, provider: &str) -> CatalogModel {
 /// Returns the `TempDir` guard — dropping it deletes the directory.
 fn isolated_cache() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
-    std::env::set_var("WARP_CATALOG_CACHE_DIR", dir.path());
+    // SAFETY: test is marked `#[serial]` so no other test reads this env var concurrently.
+    unsafe {
+        std::env::set_var("WARP_CATALOG_CACHE_DIR", dir.path());
+    }
     dir
 }
 

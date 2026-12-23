@@ -1,33 +1,35 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ai::document::AIDocumentId;
 use ai::index::full_source_code_embedding::manager::CodebaseIndexManager;
+use ai_types::AIConversationId;
 use chrono::Local;
+use cloud_object_models::CloudAIFactModel;
+use cloud_objects::cloud_object::{
+    GenericCloudObject, GenericStringObjectFormat, JsonObjectType, ObjectType,
+};
+use cloud_objects::ids::GenericStringObjectId;
 use lazy_static::lazy_static;
 use regex::Regex;
-use warp_core::features::FeatureFlag;
+use warp_features::FeatureFlag;
 use warp_graphql::generic_string_object::GenericStringObjectFormat as GraphQLFormat;
+use warp_terminal::model::BlockId;
 use warpui::{AppContext, SingletonEntity};
 
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent::{
     AIAgentAttachment, AIAgentContext, DocumentContentAttachmentSource, DriveObjectPayload,
 };
 use crate::ai::block_context::BlockContext;
 use crate::ai::blocklist::{BlocklistAIContextModel, SessionContext};
-use crate::ai::document::ai_document_model::{AIDocumentId, AIDocumentModel};
-use crate::ai::facts::CloudAIFactModel;
+use crate::ai::document::ai_document_model::AIDocumentModel;
 use crate::ai::skills::list_skills_if_changed;
-use crate::cloud_object::model::generic_string_model::{CloudStringObject, GenericStringObjectId};
+use crate::cloud_object::model::generic_string_model::CloudStringObject;
 use crate::cloud_object::model::persistence::CloudModel;
-use crate::cloud_object::{
-    GenericCloudObject, GenericStringObjectFormat, JsonObjectType, ObjectType,
-};
 #[cfg(not(target_family = "wasm"))]
 use crate::remote_server::codebase_index_model::RemoteCodebaseIndexModel;
-use crate::terminal::model::block::BlockId;
-use crate::terminal::model::session::active_session::ActiveSession;
 use crate::terminal::TerminalView;
+use crate::terminal::model::session::active_session::ActiveSession;
 
 lazy_static! {
     // Regex to match <block:[block_id]> patterns
@@ -249,19 +251,18 @@ pub(super) fn parse_context_attachments(
     }
 
     // Add pending AI document as attachment if present
-    if let Some(document_id) = context_model.pending_document_id() {
-        if let Some(content) = AIDocumentModel::as_ref(ctx).get_document_content(&document_id, ctx)
-        {
-            let document_id_str = document_id.to_string();
-            let attachment = AIAgentAttachment::DocumentContent {
-                document_id: document_id_str.clone(),
-                content,
-                source: DocumentContentAttachmentSource::PlanEdited,
-                line_range: None,
-            };
-            // Use the document ID as the reference key
-            referenced_attachments.insert(document_id_str, attachment);
-        }
+    if let Some(document_id) = context_model.pending_document_id()
+        && let Some(content) = AIDocumentModel::as_ref(ctx).get_document_content(&document_id, ctx)
+    {
+        let document_id_str = document_id.to_string();
+        let attachment = AIAgentAttachment::DocumentContent {
+            document_id: document_id_str.clone(),
+            content,
+            source: DocumentContentAttachmentSource::PlanEdited,
+            line_range: None,
+        };
+        // Use the document ID as the reference key
+        referenced_attachments.insert(document_id_str, attachment);
     }
 
     referenced_attachments

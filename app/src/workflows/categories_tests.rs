@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use crate::workflows::categories::{CategoriesView, WorkflowMatchType};
-use crate::workflows::workflow::Workflow;
+use cloud_object_models::Workflow;
+
 use crate::workflows::WorkflowType;
+use crate::workflows::categories::{CategoriesView, WorkflowMatchType};
 
 #[test]
 fn test_workflow_matches() {

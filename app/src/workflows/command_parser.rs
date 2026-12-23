@@ -4,13 +4,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
+use cloud_object_models::{ArgumentType, Workflow};
+use cloud_objects::ids::SyncId;
 use itertools::Itertools;
 use lazy_static::lazy_static;
 use regex::Regex;
 use string_offset::{ByteOffset, CharCounter, CharOffset};
-
-use super::workflow::{ArgumentType, Workflow};
-use crate::server::ids::SyncId;
 
 lazy_static! {
     /// Regex for escaped arguments in workflow command.
@@ -136,8 +135,7 @@ impl WorkflowCommandDisplayData {
     }
 
     pub fn get_argument_values(&self) -> HashMap<String, String> {
-        let args = self
-            .command_parts
+        self.command_parts
             .iter()
             .filter_map(|part| {
                 if let WorkflowCommandPart::Argument { name, value } = part {
@@ -146,8 +144,7 @@ impl WorkflowCommandDisplayData {
                     None
                 }
             })
-            .collect();
-        args
+            .collect()
     }
 
     /// Prints out the command as a string

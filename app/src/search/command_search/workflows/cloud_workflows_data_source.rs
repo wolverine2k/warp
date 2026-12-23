@@ -1,19 +1,20 @@
 use std::sync::Arc;
 
+use cloud_object_models::CloudWorkflowModel;
+use cloud_objects::ids::SyncId;
 use futures_lite::future::yield_now;
-use warpui::{AppContext, SingletonEntity};
+use warp_search_core::data_source::{Query, QueryFilter, QueryResult};
+use warp_search_core::mixer::DataSourceRunErrorWrapper;
+use warpui::{AppContext, SingletonEntity, WindowId};
+use warpui_core::r#async::BoxFuture;
 
 use super::WorkflowSearchItem;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::search::async_snapshot_data_source::AsyncSnapshotDataSource;
 use crate::search::command_search::searcher::CommandSearchItemAction;
-use crate::search::data_source::{Query, QueryResult};
-use crate::search::mixer::{BoxFuture, DataSourceRunErrorWrapper};
 use crate::search::workflows::fuzzy_match::FuzzyMatchWorkflowResult;
-use crate::search::QueryFilter;
-use crate::server::ids::SyncId;
 use crate::settings::AISettings;
-use crate::workflows::{CloudWorkflowModel, WorkflowSource};
+use crate::workflows::WorkflowSource;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 
 pub(crate) struct WorkflowMatchCandidate {
@@ -31,9 +32,10 @@ pub(crate) struct CloudWorkflowsSnapshot {
 
 /// Creates an async data source for cloud workflows (i.e. those that exist in Warp Drive).
 pub fn cloud_workflows_data_source(
+    window_id: WindowId,
 ) -> AsyncSnapshotDataSource<CloudWorkflowsSnapshot, CommandSearchItemAction> {
     AsyncSnapshotDataSource::new(
-        |query: &Query, app: &AppContext| {
+        move |query: &Query, app: &AppContext| {
             let is_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);
             let filter_to_agent_mode = query.filters.contains(&QueryFilter::AgentModeWorkflows);
             let filter_to_command_workflows =
@@ -43,7 +45,7 @@ pub fn cloud_workflows_data_source(
             let user_workspaces = UserWorkspaces::as_ref(app);
 
             let candidates: Vec<WorkflowMatchCandidate> = user_workspaces
-                .all_user_spaces(app)
+                .spaces_for_window(window_id, app)
                 .into_iter()
                 .flat_map(|space| {
                     let source: WorkflowSource = space.into();

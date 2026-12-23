@@ -1,5 +1,5 @@
+use ::settings::macros::define_settings_group;
 use settings::{RespectUserSyncSetting, SupportedPlatforms, SyncToCloud};
-use warp_core::define_settings_group;
 
 use crate::banner::BannerState;
 
@@ -16,6 +16,7 @@ define_settings_group!(VimBannerSettings, settings: [
         default: BannerState::NotDismissed,
         supported_platforms: SupportedPlatforms::ALL,
         sync_to_cloud: SyncToCloud::Globally(RespectUserSyncSetting::Yes),
+        surface: settings::SettingSurfaces::GUI,
         private: true,
     },
 ]);

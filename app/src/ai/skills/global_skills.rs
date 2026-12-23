@@ -4,11 +4,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
-use ai::skills::{provider_rank, ParsedSkill};
+use ai::skills::{ParsedSkill, provider_rank};
+use cloud_object_models::GithubRepo;
 use warp_cli::skill::SkillSpec;
 use warp_util::local_or_remote_path::LocalOrRemotePath;
-
-use crate::ai::cloud_environments::GithubRepo;
 
 /// Parse raw skill spec strings and resolve the unique set of GitHub repos they reference.
 ///
@@ -62,10 +61,10 @@ pub fn filter_skills_by_spec(
     let mut seen_paths = HashSet::new();
 
     for spec in specs {
-        if let Some(path) = matching_skill_path(repo_path, &skills_by_path, spec) {
-            if seen_paths.insert(path.clone()) {
-                selected_paths.push(path);
-            }
+        if let Some(path) = matching_skill_path(repo_path, &skills_by_path, spec)
+            && seen_paths.insert(path.clone())
+        {
+            selected_paths.push(path);
         }
     }
 

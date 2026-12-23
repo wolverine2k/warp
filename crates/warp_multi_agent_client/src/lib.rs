@@ -4,9 +4,7 @@ use futures::StreamExt as _;
 use prost::Message as _;
 use tracing_futures::Instrument as _;
 use warp_core::channel::ChannelState;
-#[cfg(feature = "agent_mode_evals")]
-use warp_server_client::base_client::EVAL_USER_ID_HEADER;
-use warp_server_client::base_client::{AmbientHeaderPolicy, BaseClient};
+use warp_server_client::base_client::{AmbientHeaderPolicy, BaseClient, TEAM_UID_HEADER};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -43,9 +41,25 @@ cfg_if::cfg_if! {
 }
 
 /// Opens a decoded multi-agent response event stream.
+///
+/// `team_uid` is the raw team UID already extracted from the caller's `TeamContext`; this
+/// crate has no visibility into that type, only the wire value. See
+/// `specs/multi-team-api-context/TECH.md`.
 pub async fn generate_multi_agent_output(
     client: &BaseClient,
     request: &warp_multi_agent_api::Request,
+    team_uid: Option<String>,
+) -> Result<OutputStream, Error> {
+    generate_multi_agent_output_with_dispatch_observer(client, request, team_uid, None::<fn()>)
+        .await
+}
+
+/// Opens a response stream with an optional callback at initial HTTP dispatch.
+pub async fn generate_multi_agent_output_with_dispatch_observer(
+    client: &BaseClient,
+    request: &warp_multi_agent_api::Request,
+    team_uid: Option<String>,
+    mut on_dispatch: Option<impl FnOnce() + Send + 'static>,
 ) -> Result<OutputStream, Error> {
     let auth_token = client
         .get_or_refresh_access_token()
@@ -70,13 +84,17 @@ pub async fn generate_multi_agent_output(
     {
         request_builder = request_builder.header(name, value);
     }
-
-    #[cfg(feature = "agent_mode_evals")]
-    if let Some(eval_user_id) = client.eval_user_id() {
-        request_builder = request_builder.header(EVAL_USER_ID_HEADER, eval_user_id.to_string());
+    if let Some(team_uid) = team_uid {
+        request_builder = request_builder.header(TEAM_UID_HEADER, team_uid);
     }
 
-    let raw_stream = client.wrap_eventsource_with_iap_detection(request_builder.eventsource());
+    let mut raw_stream = client.wrap_eventsource_with_iap_detection(request_builder.eventsource());
+    let raw_stream = futures::stream::poll_fn(move |cx| {
+        if let Some(on_dispatch) = on_dispatch.take() {
+            on_dispatch();
+        }
+        raw_stream.poll_next_unpin(cx)
+    });
     let output_stream = raw_stream.filter_map(|event| async {
         match event {
             Ok(reqwest_eventsource::Event::Message(message_event)) => {

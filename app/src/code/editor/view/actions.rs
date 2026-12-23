@@ -14,6 +14,7 @@ use warp_editor::model::{CoreEditorModel, PlainTextEditorModel};
 use warp_editor::render::element::RichTextAction;
 use warp_editor::render::model::{ExpansionType, LineCount, Location};
 use warp_editor::selection::{TextDirection, TextUnit};
+use warp_features::FeatureFlag;
 use warp_util::user_input::UserInput;
 use warpui::actions::StandardAction;
 use warpui::elements::Axis;
@@ -28,7 +29,6 @@ use crate::code::editor::model::CodeEditorModel;
 use crate::code::editor::view::{CodeEditorEvent, CodeEditorView, VimMode};
 use crate::code_review::comments::CommentId;
 use crate::editor::InteractionState;
-use crate::features::FeatureFlag;
 use crate::notebooks::editor::model::word_unit;
 use crate::util::bindings::CustomAction;
 
@@ -1265,11 +1265,8 @@ impl RichTextAction<CodeEditorView> for CodeEditorViewAction {
 
         if view.as_ref(ctx).is_selecting {
             actions_to_dispatch.push(CodeEditorViewAction::SelectionEnd);
-        } else if cmd {
-            if let Location::Text { char_offset, .. } = location {
-                actions_to_dispatch
-                    .push(CodeEditorViewAction::MaybeClickOnHoveredLink(char_offset));
-            }
+        } else if cmd && let Location::Text { char_offset, .. } = location {
+            actions_to_dispatch.push(CodeEditorViewAction::MaybeClickOnHoveredLink(char_offset));
         }
         actions_to_dispatch
     }
@@ -1309,6 +1306,17 @@ impl RichTextAction<CodeEditorView> for CodeEditorViewAction {
         _ctx: &AppContext,
     ) -> Option<Self> {
         None
+    }
+
+    fn hidden_section_clicked(
+        line_range: Range<LineCount>,
+        _parent_view: &WeakViewHandle<CodeEditorView>,
+        _ctx: &AppContext,
+    ) -> Option<Self> {
+        Some(CodeEditorViewAction::HiddenSectionExpansion {
+            line_range,
+            expansion_type: ExpansionType::Both,
+        })
     }
 
     fn middle_mouse_down(_ctx: &AppContext) -> Option<Self> {

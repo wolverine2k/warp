@@ -3,17 +3,17 @@ use std::collections::HashMap;
 
 pub use items::Items;
 use warp_core::context_flag::ContextFlag;
-use warp_core::features::FeatureFlag;
+use warp_core::ui::appearance::Appearance;
+use warp_features::FeatureFlag;
+use warp_search_core::data_source::QueryFilter;
 use warpui::elements::{Container, Flex, MouseStateHandle, ParentElement, Shrinkable, Wrap};
 use warpui::{
     AppContext, Element, Entity, ModelHandle, SingletonEntity, TypedActionView, View, ViewContext,
     WindowId,
 };
 
-use crate::appearance::Appearance;
 use crate::drive::settings::WarpDriveSettings;
 use crate::search::command_palette::FilterChipRenderer;
-use crate::search::QueryFilter;
 use crate::settings::AISettings;
 use crate::workspace::Workspace;
 
@@ -80,7 +80,7 @@ impl ZeroState {
     fn valid_query_filters(
         app: &AppContext,
         window_id: WindowId,
-    ) -> impl Iterator<Item = QueryFilter> {
+    ) -> impl Iterator<Item = QueryFilter> + use<> {
         let show_warp_drive = WarpDriveSettings::is_warp_drive_enabled(app);
 
         let mut valid_filters = vec![];

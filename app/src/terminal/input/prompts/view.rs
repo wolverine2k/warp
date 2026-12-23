@@ -1,10 +1,10 @@
+use cloud_objects::ids::SyncId;
+use warp_search_core::data_source::Query;
+use warp_search_core::mixer::SearchMixer;
 use warpui::elements::ChildView;
 use warpui::{Element, Entity, ModelHandle, View, ViewContext, ViewHandle};
 
 use crate::ai::blocklist::agent_view::AgentViewController;
-use crate::search::data_source::Query;
-use crate::search::mixer::SearchMixer;
-use crate::server::ids::SyncId;
 use crate::terminal::input::buffer_model::{InputBufferModel, InputBufferUpdateEvent};
 use crate::terminal::input::inline_menu::{InlineMenuEvent, InlineMenuPositioner, InlineMenuView};
 use crate::terminal::input::prompts::{AcceptPrompt, PromptsMenuDataSource};
@@ -32,7 +32,8 @@ impl InlinePromptsMenuView {
         positioner: &ModelHandle<InlineMenuPositioner>,
         ctx: &mut ViewContext<Self>,
     ) -> Self {
-        let data_source = ctx.add_model(PromptsMenuDataSource::new);
+        let window_id = ctx.window_id();
+        let data_source = ctx.add_model(|ctx| PromptsMenuDataSource::new(window_id, ctx));
 
         let mixer = ctx.add_model(|ctx| {
             let mut mixer = SearchMixer::<AcceptPrompt>::new();

@@ -4,8 +4,9 @@ use std::borrow::Cow;
 
 pub use model::*;
 use pathfinder_color::ColorU;
-use warp_core::features::FeatureFlag;
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::theme::color::internal_colors;
+use warp_features::FeatureFlag;
 use warpui::elements::{
     Border, Container, CrossAxisAlignment, Expanded, Flex, ParentElement, Text,
 };
@@ -18,7 +19,6 @@ use crate::ai::blocklist::agent_view::{
 };
 use crate::cmd_or_ctrl_shift;
 use crate::terminal::{self, TOGGLE_AUTOEXECUTE_MODE_KEYBINDING};
-use crate::ui_components::blended_colors;
 use crate::util::bindings::keybinding_name_to_keystroke;
 use crate::workspace::view::{
     TOGGLE_CONVERSATION_LIST_VIEW_BINDING_NAME, TOGGLE_RIGHT_PANEL_BINDING_NAME,
@@ -44,7 +44,7 @@ pub fn render_shortcut(props: ShortcutProps, app: &AppContext) -> Box<dyn Elemen
     let font_size = styles::font_size(appearance);
     let font_color = props.text_color.unwrap_or_else(|| {
         theme
-            .sub_text_color(blended_colors::neutral_1(theme).into())
+            .sub_text_color(internal_colors::neutral_1(theme).into())
             .into()
     });
     Flex::row()
@@ -90,7 +90,7 @@ pub fn render_keystroke_with_color_overrides(
             border_width: Some(1.),
             background: Some(
                 background_color
-                    .unwrap_or_else(|| blended_colors::neutral_3(theme))
+                    .unwrap_or_else(|| internal_colors::neutral_3(theme))
                     .into(),
             ),
             font_color: Some(color.unwrap_or_else(|| theme.foreground().into_solid())),
@@ -154,33 +154,31 @@ pub fn render_agent_shortcuts_view(
     ));
 
     // Code review is not available for cloud agents.
-    if !context.is_cloud_agent {
-        if let Some(keystroke) = keybinding_name_to_keystroke(TOGGLE_RIGHT_PANEL_BINDING_NAME, app)
-        {
-            shortcuts.push(render_shortcut(
-                ShortcutProps {
-                    keystroke,
-                    text: "open code review".into(),
-                    ..Default::default()
-                },
-                app,
-            ));
-        }
+    if !context.is_cloud_agent
+        && let Some(keystroke) = keybinding_name_to_keystroke(TOGGLE_RIGHT_PANEL_BINDING_NAME, app)
+    {
+        shortcuts.push(render_shortcut(
+            ShortcutProps {
+                keystroke,
+                text: "open code review".into(),
+                ..Default::default()
+            },
+            app,
+        ));
     }
 
-    if FeatureFlag::AgentViewConversationListView.is_enabled() {
-        if let Some(keystroke) =
+    if FeatureFlag::AgentViewConversationListView.is_enabled()
+        && let Some(keystroke) =
             keybinding_name_to_keystroke(TOGGLE_CONVERSATION_LIST_VIEW_BINDING_NAME, app)
-        {
-            shortcuts.push(render_shortcut(
-                ShortcutProps {
-                    keystroke,
-                    text: "toggle conversation list".into(),
-                    ..Default::default()
-                },
-                app,
-            ));
-        }
+    {
+        shortcuts.push(render_shortcut(
+            ShortcutProps {
+                keystroke,
+                text: "toggle conversation list".into(),
+                ..Default::default()
+            },
+            app,
+        ));
     }
 
     shortcuts.push(render_shortcut(
@@ -208,19 +206,18 @@ pub fn render_agent_shortcuts_view(
         app,
     ));
 
-    if !hide_cloud_zero_state_items {
-        if let Some(keystroke) =
+    if !hide_cloud_zero_state_items
+        && let Some(keystroke) =
             keybinding_name_to_keystroke(TOGGLE_AUTOEXECUTE_MODE_KEYBINDING, app)
-        {
-            shortcuts.push(render_shortcut(
-                ShortcutProps {
-                    keystroke,
-                    text: "toggle auto-accept".into(),
-                    ..Default::default()
-                },
-                app,
-            ));
-        }
+    {
+        shortcuts.push(render_shortcut(
+            ShortcutProps {
+                keystroke,
+                text: "toggle auto-accept".into(),
+                ..Default::default()
+            },
+            app,
+        ));
     }
 
     shortcuts.push(render_shortcut(
@@ -260,7 +257,7 @@ pub fn render_agent_shortcuts_view(
     .with_border(
         Border::new(1.)
             .with_sides(true, false, true, false)
-            .with_border_color(blended_colors::neutral_2(appearance.theme())),
+            .with_border_color(internal_colors::neutral_2(appearance.theme())),
     )
     .finish()
 }

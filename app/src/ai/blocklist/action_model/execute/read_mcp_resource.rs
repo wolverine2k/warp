@@ -1,20 +1,20 @@
-use futures::future::BoxFuture;
+#[cfg(not(target_family = "wasm"))]
+use ai::agent::action::AIAgentActionType;
+#[cfg(not(target_family = "wasm"))]
+use ai::agent::action_result::{AIAgentActionResultType, ReadMCPResourceResult};
 use futures::FutureExt;
+use futures::future::BoxFuture;
 #[cfg(not(target_family = "wasm"))]
 use warpui::SingletonEntity;
 use warpui::{Entity, EntityId, ModelContext, ModelHandle};
 
 use super::{ActionExecution, AnyActionExecution, ExecuteActionInput, PreprocessActionInput};
 #[cfg(not(target_family = "wasm"))]
-use crate::ai::mcp::TemplatableMCPServerManager;
+use crate::ai::agent::AIAgentAction;
 #[cfg(not(target_family = "wasm"))]
-use crate::ai::{
-    agent::{AIAgentActionResultType, ReadMCPResourceResult},
-    blocklist::{
-        action_model::{AIAgentAction, AIAgentActionType},
-        BlocklistAIPermissions,
-    },
-};
+use crate::ai::blocklist::BlocklistAIPermissions;
+#[cfg(not(target_family = "wasm"))]
+use crate::ai::mcp::TemplatableMCPServerManager;
 use crate::terminal::model::session::active_session::ActiveSession;
 
 pub struct ReadMCPResourceExecutor {
@@ -78,7 +78,7 @@ impl ReadMCPResourceExecutor {
         &mut self,
         input: ExecuteActionInput,
         ctx: &mut ModelContext<Self>,
-    ) -> impl Into<AnyActionExecution> {
+    ) -> impl Into<AnyActionExecution> + use<> {
         #[cfg(target_family = "wasm")]
         {
             ActionExecution::<()>::InvalidAction
