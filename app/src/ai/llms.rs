@@ -846,6 +846,11 @@ pub struct LLMPreferences {
     /// Rebuilt from scratch on every `ApiKeyManagerEvent::KeysUpdated`, so adds, edits, and
     /// removals all immediately propagate to the picker.
     custom_llms: Vec<LLMInfo>,
+    /// Synthetic `LLMInfo` entries built from configured BYOP providers
+    /// (`AgentProviders` + `AgentProviderSecrets`) and legacy `local:` config
+    /// so user-configured models appear in the Agent Mode and Coding pickers
+    /// and resolve through `get_llm_info`.
+    byop_llms: Vec<LLMInfo>,
     /// Synthetic `LLMInfo` entries built from the user's `AgentProviders` for
     /// orchestration pickers. Only includes providers with
     /// `available_for_orchestration = true`. Rebuilt lazily on each call to
@@ -897,8 +902,21 @@ impl LLMPreferences {
             });
         }
 
+        if FeatureFlag::LocalLlmProvider.is_enabled() {
+            ctx.subscribe_to_model(&crate::settings::AISettings::handle(ctx), |me, _, _, ctx| {
+                me.rebuild_byop_llms(ctx);
+            });
+            ctx.subscribe_to_model(
+                &::ai::local_provider::AgentProviderSecrets::handle(ctx),
+                |me, _, _, ctx| {
+                    me.rebuild_byop_llms(ctx);
+                },
+            );
+        }
+
         let base_llm_for_terminal_view = HashMap::new();
         let custom_llms = build_custom_llm_infos(ApiKeyManager::as_ref(ctx).custom_endpoints());
+        let byop_llms = build_byop_picker_llm_infos(ctx);
         let byop_orchestration_llms = if FeatureFlag::LocalLlmProvider.is_enabled() {
             crate::ai::agent_providers::build_byop_orchestration_llm_infos(ctx)
         } else {
@@ -911,6 +929,7 @@ impl LLMPreferences {
             base_llm_for_terminal_view,
             computer_use_llm_for_terminal_view: HashMap::new(),
             custom_llms,
+            byop_llms,
             byop_orchestration_llms,
             custom_model_routers: Vec::new(),
             last_seen_chatgpt_subscription_connected: None,
@@ -1048,6 +1067,7 @@ impl LLMPreferences {
     ) -> Option<&'a LLMInfo> {
         Self::server_info_for_id_router_gated(available, id)
             .or_else(|| self.custom_llm_info_for_id_if_enabled(id, app))
+            .or_else(|| self.byop_llm_info_for_id(id))
             .or_else(|| self.custom_router_llm_info_for_id_if_enabled(id))
     }
 
@@ -1060,6 +1080,7 @@ impl LLMPreferences {
         Self::server_info_for_id_router_gated(available, id)
             .filter(|info| is_usable_llm(info, app))
             .or_else(|| self.custom_llm_info_for_id_if_enabled(id, app))
+            .or_else(|| self.byop_llm_info_for_id(id))
             .or_else(|| self.custom_router_llm_info_for_id_if_enabled(id))
     }
 
@@ -1134,6 +1155,7 @@ impl LLMPreferences {
                 routers_enabled || !custom_model_routers::is_cloud_custom_router_id(llm.id.as_str())
             })
             .chain(self.custom_llm_choices(app))
+            .chain(self.byop_picker_llm_choices())
             .chain(self.custom_router_choices())
     }
 
@@ -1169,6 +1191,7 @@ impl LLMPreferences {
                 routers_enabled || !custom_model_routers::is_cloud_custom_router_id(llm.id.as_str())
             })
             .chain(self.custom_llm_choices(app))
+            .chain(self.byop_picker_llm_choices())
             .chain(self.custom_router_choices())
     }
 
@@ -1353,6 +1376,7 @@ impl LLMPreferences {
                     .info_for_id(id)
             })
             .or_else(|| self.custom_llm_info_for_id(id))
+            .or_else(|| self.byop_llm_info_for_id(id))
             .or_else(|| self.custom_router_llm_info_for_id(id))
     }
 
@@ -2182,6 +2206,31 @@ impl LLMPreferences {
         }
     }
 
+    /// Iterator over configured BYOP and legacy local-provider LLMs, gated on
+    /// `FeatureFlag::LocalLlmProvider`.
+    pub fn byop_picker_llm_choices(&self) -> std::slice::Iter<'_, LLMInfo> {
+        if FeatureFlag::LocalLlmProvider.is_enabled() {
+            self.byop_llms.iter()
+        } else {
+            (&[] as &[LLMInfo]).iter()
+        }
+    }
+
+    fn byop_llm_info_for_id(&self, id: &LLMId) -> Option<&LLMInfo> {
+        FeatureFlag::LocalLlmProvider
+            .is_enabled()
+            .then(|| self.byop_llms.iter().find(|info| info.id == *id))
+            .flatten()
+    }
+
+    fn rebuild_byop_llms(&mut self, ctx: &mut ModelContext<Self>) {
+        let updated = build_byop_picker_llm_infos(ctx);
+        if self.byop_llms != updated {
+            self.byop_llms = updated;
+            ctx.emit(LLMPreferencesEvent::UpdatedAvailableLLMs);
+        }
+    }
+
     /// Re-runs `inject_local_provider_choice` against the current cached
     /// `models_by_feature` so the picker reflects mutations to any
     /// `agents.local_provider.*` AISetting (display name, base URL, model id,
@@ -2190,6 +2239,7 @@ impl LLMPreferences {
     /// [`Self::on_server_update`] but skips the profile-cleanup pass because
     /// only the local entry can possibly change here.
     pub fn refresh_local_provider_entry(&mut self, ctx: &mut ModelContext<Self>) {
+        self.byop_llms = build_byop_picker_llm_infos(ctx);
         self.rebuild_byop_orchestration_llms(ctx);
         ctx.emit(LLMPreferencesEvent::UpdatedAvailableLLMs);
     }
@@ -2325,7 +2375,8 @@ impl LLMPreferences {
                         || preferred_base_model_info.is_some()
                         || self
                             .custom_llm_info_for_id(effective_base_model_id)
-                            .is_some();
+                            .is_some()
+                        || self.byop_llm_info_for_id(effective_base_model_id).is_some();
                     let preferred_base_model_is_admin_disabled = preferred_base_model_info
                         .is_some_and(|info| {
                             info.disable_reason == Some(DisableReason::AdminDisabled)
@@ -2335,7 +2386,8 @@ impl LLMPreferences {
                         .usable_info_for_id(effective_base_model_id, ctx)
                         .or_else(|| {
                             self.custom_llm_info_for_id_if_enabled(effective_base_model_id, ctx)
-                        });
+                        })
+                        .or_else(|| self.byop_llm_info_for_id(effective_base_model_id));
                     let effective_base_model_unusable = effective_base_model_usable.is_none();
                     let effective_base_model_is_configurable = effective_base_model_usable
                         .is_some_and(|info| info.context_window.is_configurable);
@@ -2360,7 +2412,8 @@ impl LLMPreferences {
                             .coding
                             .info_for_id(preferred_llm_id)
                             .is_some()
-                            || self.custom_llm_info_for_id(preferred_llm_id).is_some();
+                            || self.custom_llm_info_for_id(preferred_llm_id).is_some()
+                            || self.byop_llm_info_for_id(preferred_llm_id).is_some();
                         if is_recognized
                             && models_by_feature
                                 .coding
@@ -2368,6 +2421,7 @@ impl LLMPreferences {
                                 .or_else(|| {
                                     self.custom_llm_info_for_id_if_enabled(preferred_llm_id, ctx)
                                 })
+                                .or_else(|| self.byop_llm_info_for_id(preferred_llm_id))
                                 .is_none()
                         {
                             profiles.set_coding_model(&profile_id, None, ctx);
@@ -2474,10 +2528,23 @@ impl LLMPreferences {
             base_llm_for_terminal_view: HashMap::new(),
             computer_use_llm_for_terminal_view: HashMap::new(),
             custom_llms,
+            byop_llms: Vec::new(),
+            byop_orchestration_llms: Vec::new(),
             custom_model_routers: Vec::new(),
             last_seen_chatgpt_subscription_connected: None,
         }
     }
+}
+
+fn build_byop_picker_llm_infos(app: &AppContext) -> Vec<LLMInfo> {
+    if !FeatureFlag::LocalLlmProvider.is_enabled() {
+        return Vec::new();
+    }
+    let mut infos = crate::ai::agent_providers::build_byop_llm_infos(app);
+    if let Some(cfg) = crate::ai::local_provider_config::snapshot_from_app(app) {
+        infos.push(crate::ai::local_provider_config::synthetic_llm_info(&cfg));
+    }
+    infos
 }
 
 #[derive(Clone, Debug)]
