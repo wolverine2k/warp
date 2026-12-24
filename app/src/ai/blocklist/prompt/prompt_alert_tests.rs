@@ -104,7 +104,7 @@ fn apply_server_availability(app: &mut App, availability: AICreditAvailability) 
 }
 
 fn determine_state(app: &mut App) -> PromptAlertState {
-    app.read(|ctx| PromptAlertView::determine_state(&TeamlessScopeForTest, ctx))
+    app.read(|ctx| PromptAlertView::determine_state(&TeamlessScopeForTest, ctx, None))
 }
 
 #[test]

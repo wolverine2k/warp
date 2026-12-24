@@ -186,6 +186,7 @@ fn query_exchange_event_builds_persistence_upsert() {
                 text: "persist this prompt".to_owned(),
                 context: Default::default(),
                 referenced_attachments: Default::default(),
+                file_attachment_metadata: Vec::new(),
             }]
         );
     });

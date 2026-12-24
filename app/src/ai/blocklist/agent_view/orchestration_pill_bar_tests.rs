@@ -554,6 +554,7 @@ fn breadcrumbs_resolve_token_only_parent_linkage_after_restore() {
             last_event_sequence: None,
             pinned: false,
             use_warp_credits_instead_of_chatgpt: false,
+            compaction_state_json: None,
         };
         let child_data = AgentConversationData {
             server_conversation_token: None,
@@ -572,6 +573,7 @@ fn breadcrumbs_resolve_token_only_parent_linkage_after_restore() {
             last_event_sequence: None,
             pinned: false,
             use_warp_credits_instead_of_chatgpt: false,
+            compaction_state_json: None,
         };
 
         let conversations = vec![

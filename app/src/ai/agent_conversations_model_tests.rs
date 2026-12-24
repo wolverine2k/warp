@@ -1298,6 +1298,7 @@ fn test_get_entries_excludes_conversation_shadowed_by_child_task() {
                 last_event_sequence: None,
                 pinned: false,
                 use_warp_credits_instead_of_chatgpt: false,
+                compaction_state_json: None,
             },
         );
         history_model.update(&mut app, |model, ctx| {

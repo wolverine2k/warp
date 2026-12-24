@@ -809,7 +809,7 @@ fn test_has_any_ai_remaining_true_with_local_provider_model_selected() {
             model.bonus_grants.clear();
 
             assert!(
-                model.has_any_ai_remaining_for_model(ctx, Some(&model_id)),
+                model.has_any_ai_remaining_for_model(&TeamlessScopeForTest, ctx, Some(&model_id)),
                 "expected local-provider models to bypass Warp credit availability",
             );
         });
@@ -823,7 +823,7 @@ fn test_buy_credits_banner_hidden_with_local_provider_model_selected() {
         workspace
             .billing_metadata
             .tier
-            .purchase_add_on_credits_policy = Some(PurchaseAddOnCreditsPolicy { enabled: true });
+            .purchase_add_on_credits_policy = Some(standard_purchase_policy());
 
         add_user_workspaces_with_workspace(&mut app, workspace);
         let request_usage_model = add_request_usage_model(&mut app);
@@ -834,8 +834,11 @@ fn test_buy_credits_banner_hidden_with_local_provider_model_selected() {
             model.bonus_grants.clear();
 
             assert_eq!(
-                model
-                    .compute_buy_addon_credits_banner_display_state_for_model(ctx, Some(&model_id)),
+                model.compute_buy_addon_credits_banner_display_state_for_model(
+                    &TeamlessScopeForTest,
+                    ctx,
+                    Some(&model_id),
+                ),
                 BuyCreditsBannerDisplayState::Hidden,
             );
         });

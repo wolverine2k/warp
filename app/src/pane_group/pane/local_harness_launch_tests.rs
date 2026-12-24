@@ -493,7 +493,7 @@ async fn prepare_local_harness_child_launch_merges_byop_env_into_env_vars() {
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let mut byop = HashMap::new();
     byop.insert(
@@ -511,11 +511,13 @@ async fn prepare_local_harness_child_launch_merges_byop_env_into_env_vars() {
         Some("byop:prov:claude-sonnet".to_string()),
         Some("parent-run-1".to_string()),
         Some("agent-a".to_string()),
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         byop,
         None,
+        teamless_request_scope(),
     )
     .await
     .unwrap();
@@ -550,7 +552,7 @@ async fn prepare_local_harness_child_launch_with_empty_byop_env_is_unchanged() {
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let prepared = prepare_local_harness_child_launch(
         "go".to_string(),
@@ -558,11 +560,13 @@ async fn prepare_local_harness_child_launch_with_empty_byop_env_is_unchanged() {
         None,
         Some("parent-run-1".to_string()),
         Some("agent-a".to_string()),
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         HashMap::new(),
         None,
+        teamless_request_scope(),
     )
     .await
     .unwrap();
@@ -604,7 +608,7 @@ async fn prepare_local_gemini_child_writes_byop_to_settings_json() {
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let byop_config = GeminiByopConfig {
         api_key: "AIza-byop-test".to_string(),
@@ -617,11 +621,13 @@ async fn prepare_local_gemini_child_writes_byop_to_settings_json() {
         Some("byop:prov:gemini-2.5-pro".to_string()),
         Some("parent-run-1".to_string()),
         Some("agent-a".to_string()),
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         HashMap::new(),
         Some(byop_config),
+        teamless_request_scope(),
     )
     .await
     .unwrap();

@@ -58,6 +58,7 @@ fn conversation_data_with_usage_metadata(
         last_event_sequence: None,
         pinned: false,
         use_warp_credits_instead_of_chatgpt: false,
+        compaction_state_json: None,
     }
 }
 

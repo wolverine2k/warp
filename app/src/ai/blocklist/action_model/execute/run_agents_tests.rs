@@ -647,6 +647,8 @@ fn remote_run_agents_action(harness_type: &str) -> AIAgentAction {
 
 fn local_run_agents_request(model_id: &str, harness_type: &str) -> RunAgentsRequest {
     RunAgentsRequest {
+        delegated_github_coauthor_user_uid: None,
+        metadata: Default::default(),
         summary: "Run child agent".to_string(),
         base_prompt: "Help".to_string(),
         skills: vec![],
@@ -654,9 +656,12 @@ fn local_run_agents_request(model_id: &str, harness_type: &str) -> RunAgentsRequ
         harness_type: harness_type.to_string(),
         execution_mode: RunAgentsExecutionMode::Local,
         agent_run_configs: vec![RunAgentsAgentRunConfig {
+            metadata: Default::default(),
             name: "child".to_string(),
             prompt: "Help".to_string(),
             title: String::new(),
+            agent_identity_uid: String::new(),
+            model_id: String::new(),
         }],
         plan_id: String::new(),
         harness_auth_secret_name: None,
@@ -790,9 +795,12 @@ fn validate_request_passes_through_first_party_model_ids() {
 #[test]
 fn byop_model_id_threads_into_local_native_start_mode() {
     let cfg = RunAgentsAgentRunConfig {
+        metadata: Default::default(),
         name: "child".to_string(),
         prompt: "Investigate".to_string(),
         title: String::new(),
+        agent_identity_uid: String::new(),
+        model_id: String::new(),
     };
     let byop_model_id = llm_id::encode("prov-openai", "model-1").to_string();
 
@@ -818,9 +826,12 @@ fn byop_model_id_threads_into_local_native_start_mode() {
 #[test]
 fn empty_harness_is_treated_as_native_oz() {
     let cfg = RunAgentsAgentRunConfig {
+        metadata: Default::default(),
         name: "child".to_string(),
         prompt: "Investigate".to_string(),
         title: String::new(),
+        agent_identity_uid: String::new(),
+        model_id: String::new(),
     };
     let byop_model_id = llm_id::encode("prov-openai", "model-1").to_string();
 
@@ -847,9 +858,12 @@ fn empty_harness_is_treated_as_native_oz() {
 fn byop_model_id_threads_into_codex_local_when_harness_set() {
     let _local_codex = FeatureFlag::LocalClaudeCodexChildHarnesses.override_enabled(true);
     let cfg = RunAgentsAgentRunConfig {
+        metadata: Default::default(),
         name: "child".to_string(),
         prompt: "Investigate".to_string(),
         title: String::new(),
+        agent_identity_uid: String::new(),
+        model_id: String::new(),
     };
     let byop_model_id = llm_id::encode("prov-openai", "model-1").to_string();
 
@@ -875,9 +889,12 @@ fn byop_model_id_threads_into_codex_local_when_harness_set() {
 #[test]
 fn empty_model_id_returns_none_on_local_native() {
     let cfg = RunAgentsAgentRunConfig {
+        metadata: Default::default(),
         name: "child".to_string(),
         prompt: "Investigate".to_string(),
         title: String::new(),
+        agent_identity_uid: String::new(),
+        model_id: String::new(),
     };
 
     let mode =

@@ -672,6 +672,7 @@ fn test_conversation_mode_carries_no_runner() {
                 last_event_sequence: None,
                 pinned: false,
                 use_warp_credits_instead_of_chatgpt: false,
+                compaction_state_json: None,
             },
         );
 

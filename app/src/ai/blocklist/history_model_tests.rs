@@ -3290,7 +3290,7 @@ fn test_initialize_output_for_response_stream_ignores_synthetic_local_conversati
                 .clone();
             let request_input = RequestInput {
                 conversation_id,
-                input_messages: std::collections::HashMap::from([(task_id, exchange.input)]),
+                input_messages: vec![(task_id, exchange.input)],
                 working_directory: exchange.working_directory,
                 model_id: exchange.model_id,
                 coding_model_id: exchange.coding_model_id,
@@ -5324,6 +5324,7 @@ fn straddle_rewind_followup_requests_are_clean_and_durable() {
                 last_event_sequence: None,
                 pinned: false,
                 use_warp_credits_instead_of_chatgpt: false,
+                compaction_state_json: None,
             }),
         )
         .expect("conversation should build");

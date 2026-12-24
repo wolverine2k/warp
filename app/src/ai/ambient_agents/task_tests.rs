@@ -1,10 +1,10 @@
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 
+use cloud_object_models::HarnessAuthSecretsConfig;
 use super::{
     AgentConfigSnapshot, AgentSource, AmbientAgentLiveSessionState, AmbientAgentTask,
-    AmbientAgentTaskState, ExecutionLocation, HarnessAuthSecretsConfig, TaskStatusErrorCode,
-    TaskStatusMessage,
+    AmbientAgentTaskState, ExecutionLocation, TaskStatusErrorCode, TaskStatusMessage,
 };
 
 fn make_task(snapshot_name: Option<&str>, title: &str) -> AmbientAgentTask {

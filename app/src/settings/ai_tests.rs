@@ -1069,6 +1069,9 @@ fn picker_filter_matches_anthropic_byop_to_claude_code_only() {
     assert!(
         !byop_harness_compatible(api, "opencode"),
         "Anthropic should NOT be compatible with opencode harness"
+    );
+}
+
 // VOICE_INPUT_LANGUAGES catalog tests
 
 #[test]
@@ -1198,6 +1201,11 @@ fn toggle_agent_provider_orchestration_availability_flips_the_field() {
                 !settings.agent_providers.value()[0].available_for_orchestration,
                 "toggle should have flipped back to false"
             );
+        });
+    });
+}
+
+#[test]
 fn test_voice_input_languages_codes_and_names_are_valid_and_unique() {
     use std::collections::HashSet;
 

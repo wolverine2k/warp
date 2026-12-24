@@ -11,10 +11,6 @@ fn prepare_gemini_settings_creates_file_with_api_key_auth() {
     let settings_path = tmp.path().join("settings.json");
 
     prepare_gemini_settings(&settings_path, false, &HashMap::new(), None).unwrap();
-}
-
-    prepare_gemini_settings(&settings_path, false, &HashMap::new(, None)).unwrap();
-
 
     let settings: Value = serde_json::from_slice(&fs::read(settings_path).unwrap()).unwrap();
     assert_eq!(
@@ -312,7 +308,7 @@ fn prepare_gemini_settings_preserves_mcp_servers_without_terminal_registrations(
     let existing = json!({"existing": {"url": "https://existing.example/sse", "timeout": 9000}});
     fs::write(&path, json!({"mcpServers": existing}).to_string()).unwrap();
 
-    prepare_gemini_settings(&path, false, &HashMap::new(, None)).unwrap();
+    prepare_gemini_settings(&path, false, &HashMap::new(), None).unwrap();
 
     let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(settings["mcpServers"], existing);

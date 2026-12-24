@@ -49,6 +49,7 @@ fn build_history_model(prompts: Vec<String>) -> BlocklistAIHistoryModel {
                 text,
                 context: Default::default(),
                 referenced_attachments: Default::default(),
+                file_attachment_metadata: Vec::new(),
             }],
             output_status: AIQueryHistoryOutputStatus::Completed,
             working_directory: None,

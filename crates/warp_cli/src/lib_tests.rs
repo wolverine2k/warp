@@ -2377,7 +2377,7 @@ fn artifact_help_hides_upload_but_keeps_download_visible() {
 
 #[test]
 fn oss_help_uses_local_warp_branding() {
-    warp_core::features::mark_initialized();
+    warp_features::mark_initialized();
 
     let mut command = Args::clap_command();
     let help = command.render_help().to_string();
