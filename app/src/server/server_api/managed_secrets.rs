@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use cynic::{MutationBuilder, QueryBuilder};
+use warp_graphql::client::{get_request_context, get_user_facing_error_message};
 use warp_graphql::managed_secrets::{ManagedSecret, ManagedSecretType};
 use warp_graphql::mutations::create_managed_secret::{
     CreateManagedSecret, CreateManagedSecretInput, CreateManagedSecretResult,
@@ -33,21 +34,37 @@ use warp_graphql::queries::managed_secret_config::{
 use warp_graphql::queries::task_secrets::{
     ManagedSecretValue, TaskSecrets, TaskSecretsInput, TaskSecretsResult, TaskSecretsVariables,
 };
-pub use warp_managed_secrets::client::{ManagedSecretConfigs, ManagedSecretsClient};
-use warp_managed_secrets::client::{SecretOwner, TaskIdentityToken};
+use warp_managed_secrets::client::{
+    ManagedSecretConfigs, ManagedSecretsClient, SecretOwner, TaskIdentityToken,
+};
 
 use super::ServerApi;
-use crate::server::graphql::{get_request_context, get_user_facing_error_message};
+use crate::server::team_scope::RequestTeamScope;
+
+pub(crate) type AppManagedSecretManager =
+    warp_managed_secrets::ManagedSecretManager<RequestTeamScope>;
+pub(crate) type AppManagedSecretsClient = dyn ManagedSecretsClient<RequestScope = RequestTeamScope>;
+/// A server-sanitized error suitable for displaying when identity-token issuance fails.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct IdentityTokenUserFacingError(pub String);
 
 #[cfg_attr(not(target_family = "wasm"), async_trait)]
 #[cfg_attr(target_family = "wasm", async_trait(?Send))]
 impl ManagedSecretsClient for ServerApi {
-    async fn get_managed_secret_configs(&self) -> Result<ManagedSecretConfigs> {
+    type RequestScope = RequestTeamScope;
+
+    async fn get_managed_secret_configs(
+        &self,
+        request_scope: &Self::RequestScope,
+    ) -> Result<ManagedSecretConfigs> {
         let variables = GetManagedSecretConfigVariables {
             request_context: get_request_context(),
         };
         let operation = GetManagedSecretConfig::build(variables);
-        let response = self.send_graphql_request(operation, None).await?;
+        let response = self
+            .send_graphql_request_for_team(operation, *request_scope)
+            .await?;
 
         match response.user {
             UserResult::UserOutput(output) => {
@@ -80,6 +97,7 @@ impl ManagedSecretsClient for ServerApi {
 
     async fn create_managed_secret(
         &self,
+        request_scope: &Self::RequestScope,
         owner: SecretOwner,
         name: String,
         secret_type: ManagedSecretType,
@@ -108,7 +126,9 @@ impl ManagedSecretsClient for ServerApi {
             request_context: get_request_context(),
         };
         let operation = CreateManagedSecret::build(variables);
-        let response = self.send_graphql_request(operation, None).await?;
+        let response = self
+            .send_graphql_request_for_team(operation, *request_scope)
+            .await?;
 
         match response.create_managed_secret {
             CreateManagedSecretResult::CreateManagedSecretOutput(output) => {
@@ -123,7 +143,12 @@ impl ManagedSecretsClient for ServerApi {
         }
     }
 
-    async fn delete_managed_secret(&self, owner: SecretOwner, name: String) -> Result<()> {
+    async fn delete_managed_secret(
+        &self,
+        request_scope: &Self::RequestScope,
+        owner: SecretOwner,
+        name: String,
+    ) -> Result<()> {
         let graphql_owner = match owner {
             SecretOwner::CurrentUser => Owner {
                 type_: OwnerType::User,
@@ -143,7 +168,9 @@ impl ManagedSecretsClient for ServerApi {
             request_context: get_request_context(),
         };
         let operation = DeleteManagedSecret::build(variables);
-        let response = self.send_graphql_request(operation, None).await?;
+        let response = self
+            .send_graphql_request_for_team(operation, *request_scope)
+            .await?;
 
         match response.delete_managed_secret {
             DeleteManagedSecretResult::DeleteManagedSecretOutput(_) => Ok(()),
@@ -158,6 +185,7 @@ impl ManagedSecretsClient for ServerApi {
 
     async fn update_managed_secret(
         &self,
+        request_scope: &Self::RequestScope,
         owner: SecretOwner,
         name: String,
         encrypted_value: Option<String>,
@@ -184,7 +212,9 @@ impl ManagedSecretsClient for ServerApi {
             request_context: get_request_context(),
         };
         let operation = UpdateManagedSecret::build(variables);
-        let response = self.send_graphql_request(operation, None).await?;
+        let response = self
+            .send_graphql_request_for_team(operation, *request_scope)
+            .await?;
 
         match response.update_managed_secret {
             UpdateManagedSecretResult::UpdateManagedSecretOutput(output) => {
@@ -201,6 +231,7 @@ impl ManagedSecretsClient for ServerApi {
 
     async fn list_harness_auth_secrets(
         &self,
+        request_scope: &Self::RequestScope,
         harness: warp_graphql::ai::AgentHarness,
     ) -> Result<Vec<ManagedSecret>> {
         let Some(harness_input) = Option::<
@@ -215,7 +246,9 @@ impl ManagedSecretsClient for ServerApi {
             request_context: get_request_context(),
         };
         let operation = ListHarnessAuthSecrets::build(variables);
-        let response = self.send_graphql_request(operation, None).await?;
+        let response = self
+            .send_graphql_request_for_team(operation, *request_scope)
+            .await?;
 
         match response.harness_auth_secrets {
             warp_graphql::queries::list_harness_auth_secrets::HarnessAuthSecretsResult::HarnessAuthSecretsOutput(output) => {
@@ -230,14 +263,23 @@ impl ManagedSecretsClient for ServerApi {
         }
     }
 
-    async fn list_secrets(&self) -> Result<Vec<ManagedSecret>> {
+    async fn list_secrets(
+        &self,
+        request_scope: Option<&Self::RequestScope>,
+    ) -> Result<Vec<ManagedSecret>> {
         let variables = ListManagedSecretsVariables {
             // Pagination over managed secrets is not yet supported.
             input: ManagedSecretsInput { cursor: None },
             request_context: get_request_context(),
         };
         let operation = ListManagedSecrets::build(variables);
-        let response = self.send_graphql_request(operation, None).await?;
+        let response = match request_scope {
+            Some(request_scope) => {
+                self.send_graphql_request_for_team(operation, *request_scope)
+                    .await?
+            }
+            None => self.send_graphql_request(operation, None).await?,
+        };
 
         match response.managed_secrets {
             ManagedSecretsResult::ManagedSecretsOutput(output) => Ok(output.managed_secrets),
@@ -259,29 +301,38 @@ impl ManagedSecretsClient for ServerApi {
             input: TaskSecretsInput {
                 task_id: cynic::Id::new(task_id),
                 workload_token,
+                include_gateway: Some(false),
             },
             request_context: get_request_context(),
         };
         let operation = TaskSecrets::build(variables);
         let response = self.send_graphql_request(operation, None).await?;
 
-        match response.task_secrets {
-            TaskSecretsResult::TaskSecretsOutput(output) => {
-                let mut secrets = HashMap::new();
-                for entry in output.secrets {
-                    secrets.insert(entry.name, entry.value);
-                }
-                Ok(secrets)
-            }
-            TaskSecretsResult::UserFacingError(error) => {
-                Err(anyhow!(get_user_facing_error_message(error)))
-            }
-            TaskSecretsResult::Unknown => Err(anyhow!("Unknown error while getting task secrets")),
-        }
+        task_secrets_from_result(response.task_secrets)
+    }
+
+    async fn get_task_startup_secrets(
+        &self,
+        task_id: String,
+        workload_token: String,
+    ) -> Result<warp_managed_secrets::client::TaskStartupSecrets> {
+        let variables = TaskSecretsVariables {
+            input: TaskSecretsInput {
+                task_id: cynic::Id::new(task_id),
+                workload_token,
+                include_gateway: Some(true),
+            },
+            request_context: get_request_context(),
+        };
+        let response = self
+            .send_graphql_request(TaskSecrets::build(variables), None)
+            .await?;
+        task_startup_secrets_from_result(response.task_secrets)
     }
 
     async fn issue_task_identity_token(
         &self,
+        request_scope: Option<&Self::RequestScope>,
         options: warp_managed_secrets::client::IdentityTokenOptions,
     ) -> Result<TaskIdentityToken> {
         let requested_duration_seconds = options
@@ -298,7 +349,13 @@ impl ManagedSecretsClient for ServerApi {
             request_context: get_request_context(),
         };
         let operation = IssueTaskIdentityToken::build(variables);
-        let response = self.send_graphql_request(operation, None).await?;
+        let response = match request_scope {
+            Some(request_scope) => {
+                self.send_graphql_request_for_team(operation, *request_scope)
+                    .await?
+            }
+            None => self.send_graphql_request(operation, None).await?,
+        };
 
         match response.issue_task_identity_token {
             IssueTaskIdentityTokenResult::IssueTaskIdentityTokenOutput(output) => {
@@ -309,7 +366,7 @@ impl ManagedSecretsClient for ServerApi {
                 })
             }
             IssueTaskIdentityTokenResult::UserFacingError(error) => {
-                Err(anyhow!(get_user_facing_error_message(error)))
+                Err(IdentityTokenUserFacingError(get_user_facing_error_message(error)).into())
             }
             IssueTaskIdentityTokenResult::Unknown => {
                 Err(anyhow!("Unknown error while issuing task identity token"))
@@ -317,3 +374,34 @@ impl ManagedSecretsClient for ServerApi {
         }
     }
 }
+
+pub(super) fn task_secrets_from_result(
+    result: TaskSecretsResult,
+) -> Result<HashMap<String, ManagedSecretValue>> {
+    task_startup_secrets_from_result(result).map(|data| data.secrets)
+}
+
+pub(super) fn task_startup_secrets_from_result(
+    result: TaskSecretsResult,
+) -> Result<warp_managed_secrets::client::TaskStartupSecrets> {
+    match result {
+        TaskSecretsResult::TaskSecretsOutput(output) => {
+            Ok(warp_managed_secrets::client::TaskStartupSecrets {
+                gateway: output.gateway,
+                secrets: output
+                    .secrets
+                    .into_iter()
+                    .map(|entry| (entry.name, entry.value))
+                    .collect(),
+            })
+        }
+        TaskSecretsResult::UserFacingError(error) => {
+            Err(anyhow!(get_user_facing_error_message(error)))
+        }
+        TaskSecretsResult::Unknown => Err(anyhow!("Unknown error while getting task secrets")),
+    }
+}
+
+#[cfg(test)]
+#[path = "managed_secrets_tests.rs"]
+mod tests;

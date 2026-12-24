@@ -10,13 +10,14 @@
 
 use std::collections::HashMap;
 
-use ai::local_provider::{AgentProviderSecrets, LocalProviderConfig};
 use ai::LLMId;
-use warp_core::features::FeatureFlag;
+use ai::llm_provider::LLMProvider;
+use ai::local_provider::{AgentProviderSecrets, LocalProviderConfig};
+use warp_features::FeatureFlag;
 use warpui::{AppContext, SingletonEntity};
 
 use crate::ai::llms::{
-    LLMContextWindow, LLMInfo, LLMModelHost, LLMProvider, LLMUsageMetadata, RoutingHostConfig,
+    LLMContextWindow, LLMInfo, LLMModelHost, LLMUsageMetadata, RoutingHostConfig,
 };
 use crate::settings::ai::AISettings;
 

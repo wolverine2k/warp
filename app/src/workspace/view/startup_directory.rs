@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use warp_terminal::shell::ShellLaunchData;
 use warpui::{AppContext, SingletonEntity, ViewContext, WindowId};
 
 use super::Workspace;
@@ -9,7 +10,6 @@ use crate::terminal::available_shells::AvailableShell;
 #[cfg(feature = "local_tty")]
 use crate::terminal::available_shells::AvailableShells;
 use crate::terminal::session_settings::{NewSessionSource, SessionSettings};
-use crate::terminal::ShellLaunchData;
 
 impl Workspace {
     /// Helper function to compute the initial directory for a new session

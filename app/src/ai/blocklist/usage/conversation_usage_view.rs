@@ -1,11 +1,17 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use ai_types::AIConversationId;
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
-use warp_core::features::FeatureFlag;
-use warp_core::ui::theme::color::internal_colors;
+use persistence::model::{
+    ContextWindowSegment, ContextWindowSegmentType, FULL_TERMINAL_USE_CATEGORY, ModelTokenUsage,
+    PRIMARY_AGENT_CATEGORY, token_usage_category_display_name,
+};
 use warp_core::ui::Icon;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::theme::color::internal_colors;
+use warp_features::FeatureFlag;
 use warpui::elements::{
     Border, ChildAnchor, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, DropShadow,
     Empty, Flex, Hoverable, MainAxisSize, MouseStateHandle, OffsetPositioning, ParentAnchor,
@@ -16,23 +22,19 @@ use warpui::platform::Cursor;
 use warpui::text_layout::ClipConfig;
 use warpui::{AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext};
 
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::agent_view::orchestration_pill_bar::{
     render_agent_avatar_disc, render_orchestrator_avatar_disc,
 };
 use crate::ai::blocklist::orchestration_topology::descendant_conversation_ids_in_spawn_order;
 use crate::ai::blocklist::usage::render_context_window_usage_icon;
 use crate::ai::blocklist::usage::rollup::{
-    compute_orchestration_rollup, AgentAvatar, OrchestrationCreditRollup, PerAgentCreditEntry,
+    AgentAvatar, OrchestrationCreditRollup, PerAgentCreditEntry, compute_orchestration_rollup,
 };
-use crate::ai::blocklist::view_util::format_credits;
+use crate::ai::blocklist::view_util::{
+    UsageLabelKind, effective_usage_unit, format_credits, format_usage, usage_label,
+};
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
-use crate::appearance::Appearance;
-use crate::persistence::model::{
-    token_usage_category_display_name, ContextWindowSegment, ContextWindowSegmentType,
-    ModelTokenUsage, FULL_TERMINAL_USE_CATEGORY, PRIMARY_AGENT_CATEGORY,
-};
-use crate::ui_components::blended_colors;
+use crate::settings::{AISettings, AISettingsChangedEvent, UsageDisplayUnit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -56,6 +58,12 @@ pub struct ConversationUsageInfo {
     pub lines_added: i32,
     pub lines_removed: i32,
     pub commands_executed: i32,
+    /// Total cost billed to the customer across the whole conversation so
+    /// far, in US cents. `None` when the server has not established one.
+    pub total_cost_in_cents: Option<f32>,
+    /// Total cost billed to the customer over the last block, in US cents.
+    /// `None` when the server streamed no charges for it.
+    pub cost_in_cents_for_last_block: Option<f32>,
 }
 
 /// Timing information for the last set of agent responses
@@ -160,6 +168,12 @@ impl ConversationUsageView {
         parent_conversation_id: AIConversationId,
         ctx: &mut ViewContext<Self>,
     ) -> Self {
+        ctx.subscribe_to_model(&AISettings::handle(ctx), |_, _, event, ctx| {
+            if matches!(event, AISettingsChangedEvent::UsageDisplayUnit { .. }) {
+                ctx.notify();
+            }
+        });
+
         let history_model = BlocklistAIHistoryModel::handle(ctx);
         ctx.subscribe_to_model(&history_model, move |_, history, event, ctx| {
             // Narrow to events that can actually change *this* orchestrator's
@@ -302,7 +316,7 @@ impl ConversationUsageView {
         let appearance = Appearance::as_ref(app);
         let theme = appearance.theme();
         let font_size = appearance.ui_font_size() + 2.;
-        let text_color = blended_colors::text_main(theme, theme.surface_2());
+        let text_color = internal_colors::text_main(theme, theme.surface_2());
         let context_window_breakdown_enabled = FeatureFlag::ContextWindowUsageBreakdown
             .is_enabled()
             && !context_window_segment_display_rows(
@@ -323,48 +337,72 @@ impl ConversationUsageView {
         ));
         values.push(render_section_header("".to_string(), appearance));
 
-        // "Credits spent (total)" value: use the rollup total when available,
-        // otherwise the orchestrator's own self total (today's behavior).
-        // PRODUCT invariants 2a, 11.
         let total_credits_value = rollup
             .as_ref()
             .map(|r| r.total_credits)
             .unwrap_or(self.usage_info.credits_spent + self.usage_info.platform_credits_spent);
 
+        let total_cost_in_cents_value = rollup
+            .as_ref()
+            .map(|r| r.total_cost_in_cents)
+            .unwrap_or(self.usage_info.total_cost_in_cents);
+        let total_usage_display_unit = effective_usage_unit(total_cost_in_cents_value, app);
+
         if self.display_mode == DisplayMode::Footer
-            && self.usage_info.credits_spent_for_last_block.is_some()
+            && let Some(last_block_credits) = self.usage_info.credits_spent_for_last_block
         {
-            let last_block_credits = self.usage_info.credits_spent_for_last_block.unwrap();
+            let last_block_usage_display_unit =
+                effective_usage_unit(self.usage_info.cost_in_cents_for_last_block, app);
             labels.push(render_label_text(
-                "Credits spent (last response)",
+                &usage_label(
+                    UsageLabelKind::LastResponse,
+                    self.usage_info.cost_in_cents_for_last_block,
+                    last_block_usage_display_unit,
+                ),
                 appearance,
             ));
             values.push(render_value_text(
-                format_credits(last_block_credits),
+                format_usage(
+                    last_block_credits,
+                    self.usage_info.cost_in_cents_for_last_block,
+                    last_block_usage_display_unit,
+                ),
                 appearance,
             ));
 
-            labels.push(render_label_text("Credits spent (total)", appearance));
-            values.push(self.render_total_credits_value_row(
+            labels.push(render_label_text(
+                &usage_label(
+                    UsageLabelKind::Total,
+                    total_cost_in_cents_value,
+                    total_usage_display_unit,
+                ),
+                appearance,
+            ));
+            values.push(self.render_total_usage_value_row(
                 total_credits_value,
+                total_cost_in_cents_value,
+                total_usage_display_unit,
                 rollup.as_ref(),
                 appearance,
             ));
         } else {
-            labels.push(render_label_text("Credits spent", appearance));
-            values.push(self.render_total_credits_value_row(
+            labels.push(render_label_text(
+                &usage_label(
+                    UsageLabelKind::Plain,
+                    total_cost_in_cents_value,
+                    total_usage_display_unit,
+                ),
+                appearance,
+            ));
+            values.push(self.render_total_usage_value_row(
                 total_credits_value,
+                total_cost_in_cents_value,
+                total_usage_display_unit,
                 rollup.as_ref(),
                 appearance,
             ));
         }
 
-        // Per-agent breakdown rows render immediately beneath the
-        // "Credits spent (total)" row so they read as a drill-down of
-        // that value, not as a separate section appended at the bottom
-        // of the card. The rows are pushed into the same two-column
-        // label/value layout as the rest of the usage summary; the
-        // existing flex spacing handles indentation.
         self.append_per_agent_rows(&mut labels, &mut values, rollup.as_ref(), appearance);
 
         labels.push(render_label_text("Tool calls", appearance));
@@ -583,62 +621,60 @@ impl ConversationUsageView {
         ));
 
         // Last response time
-        if self.display_mode == DisplayMode::Footer {
-            if let Some(timing) = &self.timing_info {
-                if timing.time_to_first_token_ms != 0
-                    || timing.total_agent_response_time_ms != 0
-                    || timing.wall_to_wall_response_time_ms.is_some()
-                {
-                    // Space between sections
-                    labels.push(
-                        Container::new(Empty::new().finish())
-                            .with_margin_top(12.)
-                            .finish(),
-                    );
-                    values.push(
-                        Container::new(Empty::new().finish())
-                            .with_margin_top(12.)
-                            .finish(),
-                    );
+        if self.display_mode == DisplayMode::Footer
+            && let Some(timing) = &self.timing_info
+            && (timing.time_to_first_token_ms != 0
+                || timing.total_agent_response_time_ms != 0
+                || timing.wall_to_wall_response_time_ms.is_some())
+        {
+            // Space between sections
+            labels.push(
+                Container::new(Empty::new().finish())
+                    .with_margin_top(12.)
+                    .finish(),
+            );
+            values.push(
+                Container::new(Empty::new().finish())
+                    .with_margin_top(12.)
+                    .finish(),
+            );
 
-                    // Section header
-                    labels.push(render_section_header(
-                        "LAST RESPONSE TIME".to_string(),
-                        appearance,
-                    ));
-                    values.push(render_section_header("".to_string(), appearance));
+            // Section header
+            labels.push(render_section_header(
+                "LAST RESPONSE TIME".to_string(),
+                appearance,
+            ));
+            values.push(render_section_header("".to_string(), appearance));
 
-                    labels.push(render_label_text("Time to first token", appearance));
-                    values.push(render_value_text(
-                        format!(
-                            "{:.1} seconds",
-                            timing.time_to_first_token_ms as f64 / 1000.0
-                        ),
-                        appearance,
-                    ));
+            labels.push(render_label_text("Time to first token", appearance));
+            values.push(render_value_text(
+                format!(
+                    "{:.1} seconds",
+                    timing.time_to_first_token_ms as f64 / 1000.0
+                ),
+                appearance,
+            ));
 
-                    labels.push(render_label_text("Total agent response time", appearance));
-                    values.push(render_value_text(
-                        format!(
-                            "{:.1} seconds",
-                            timing.total_agent_response_time_ms as f64 / 1000.0
-                        ),
-                        appearance,
-                    ));
+            labels.push(render_label_text("Total agent response time", appearance));
+            values.push(render_value_text(
+                format!(
+                    "{:.1} seconds",
+                    timing.total_agent_response_time_ms as f64 / 1000.0
+                ),
+                appearance,
+            ));
 
-                    if let Some(wall_ms) = timing.wall_to_wall_response_time_ms {
-                        if wall_ms != 0 {
-                            labels.push(render_label_text(
-                                "Total time (including tool calls)",
-                                appearance,
-                            ));
-                            values.push(render_value_text(
-                                format!("{:.1} seconds", wall_ms as f64 / 1000.0),
-                                appearance,
-                            ));
-                        }
-                    }
-                }
+            if let Some(wall_ms) = timing.wall_to_wall_response_time_ms
+                && wall_ms != 0
+            {
+                labels.push(render_label_text(
+                    "Total time (including tool calls)",
+                    appearance,
+                ));
+                values.push(render_value_text(
+                    format!("{:.1} seconds", wall_ms as f64 / 1000.0),
+                    appearance,
+                ));
             }
         }
 
@@ -696,16 +732,16 @@ impl ConversationUsageView {
         }
     }
 
-    /// Renders the "Credits spent (total)" value cell. When a rollup
-    /// applies, the cell is a row with the value followed by a
-    /// "View details ▾" / "Hide details ▴" toggle.
-    fn render_total_credits_value_row(
+    fn render_total_usage_value_row(
         &self,
         total_credits: f32,
+        total_cost_in_cents: Option<f32>,
+        usage_display_unit: UsageDisplayUnit,
         rollup: Option<&OrchestrationCreditRollup>,
         appearance: &Appearance,
     ) -> Box<dyn Element> {
-        let value_text = render_value_text(format_credits(total_credits), appearance);
+        let usage_text = format_usage(total_credits, total_cost_in_cents, usage_display_unit);
+        let value_text = render_value_text(usage_text, appearance);
         if rollup.is_none() {
             return value_text;
         }
@@ -743,8 +779,8 @@ impl ConversationUsageView {
         let theme = appearance.theme();
         let background = theme.surface_2();
         let font_size = appearance.ui_font_size() + 2.;
-        let label_color = blended_colors::text_disabled(theme, background);
-        let value_color = blended_colors::text_sub(theme, background);
+        let label_color = internal_colors::text_disabled(theme, background);
+        let value_color = internal_colors::text_sub(theme, background);
         let rows = context_window_segment_display_rows(
             self.usage_info.context_window_usage,
             &self.usage_info.context_window_segments,
@@ -825,7 +861,7 @@ impl ConversationUsageView {
             appearance.ui_font_family(),
             font_size,
         )
-        .with_color(blended_colors::text_disabled(theme, bg))
+        .with_color(internal_colors::text_disabled(theme, bg))
         .soft_wrap(false)
         .with_clip(ClipConfig::ellipsis())
         .finish();
@@ -844,7 +880,7 @@ impl ConversationUsageView {
             appearance.ui_font_family(),
             font_size,
         )
-        .with_color(blended_colors::text_sub(theme, bg))
+        .with_color(internal_colors::text_sub(theme, bg))
         .finish();
         (label, value)
     }
@@ -972,7 +1008,7 @@ fn render_section_header(header_label: String, appearance: &Appearance) -> Box<d
             appearance.overline_font_family(),
             appearance.overline_font_size(),
         )
-        .with_color(blended_colors::text_disabled(theme, background))
+        .with_color(internal_colors::text_disabled(theme, background))
         .finish(),
     )
     .with_margin_bottom(4.)
@@ -991,7 +1027,7 @@ fn render_label_text(text: &str, appearance: &Appearance) -> Box<dyn Element> {
     let font_size = appearance.ui_font_size() + 2.;
 
     Text::new(text.to_string(), appearance.ui_font_family(), font_size)
-        .with_color(blended_colors::text_sub(theme, theme.surface_2()))
+        .with_color(internal_colors::text_sub(theme, theme.surface_2()))
         .finish()
 }
 
@@ -999,7 +1035,7 @@ fn render_label_text(text: &str, appearance: &Appearance) -> Box<dyn Element> {
 fn render_value_text(text: String, appearance: &Appearance) -> Box<dyn Element> {
     let theme = appearance.theme();
     let font_size = appearance.ui_font_size() + 2.;
-    let text_color = blended_colors::text_main(theme, theme.surface_2());
+    let text_color = internal_colors::text_main(theme, theme.surface_2());
 
     Text::new(text, appearance.ui_font_family(), font_size)
         .with_color(text_color)

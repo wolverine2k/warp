@@ -1,7 +1,7 @@
+use cloud_object_models::Workflow;
 use fuzzy_match::FuzzyMatchResult;
 use ordered_float::OrderedFloat;
-
-use crate::workflows::workflow::Workflow;
+use warp_errors::report_error;
 
 #[derive(Clone, Debug)]
 /// Result of fuzzy matching a [`Workflow`].
@@ -83,7 +83,7 @@ impl FuzzyMatchWorkflowResult {
             // This branch should never be executed because a workflows search result should
             // always have some match with the query, otherwise it should not appear as a
             // result.
-            log::error!("Workflow has neither a name nor command match result.");
+            report_error!("Workflow has neither a name nor command match result.");
             OrderedFloat(f64::MIN)
         } else {
             // All attributes have equal weight, so just take the avg score

@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use deltae::*;
-use kmeans_colors::{get_kmeans_hamerly, Calculate, CentroidData, Sort};
+use kmeans_colors::{Calculate, CentroidData, Sort, get_kmeans_hamerly};
 use palette::{FromColor, IntoColor, Lab, Pixel, Srgb, Srgba};
 use pathfinder_color::ColorU;
-
-use crate::util::color::hex_color::coloru_from_hex_string;
+use warp_core::ui::color::hex_color::coloru_from_hex_string;
+use warp_errors::report_error;
 
 /// Uses a k-means algorithm to identify the 5 most average colors in an image.
 pub fn top_colors_for_image(image_path: PathBuf) -> Result<Vec<ColorU>> {
@@ -27,7 +27,10 @@ pub fn top_colors_for_image(image_path: PathBuf) -> Result<Vec<ColorU>> {
                 .map(|color| match coloru_from_hex_string(color) {
                     Ok(color_u) => color_u,
                     Err(e) => {
-                        log::error!("kmeans algorithm did not produce valid hex strings: {e}");
+                        report_error!(
+                            anyhow::Error::new(e)
+                                .context("kmeans algorithm did not produce valid hex strings")
+                        );
                         ColorU::black()
                     }
                 })

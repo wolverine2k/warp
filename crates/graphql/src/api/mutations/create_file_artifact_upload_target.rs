@@ -1,7 +1,8 @@
+use warp_graphql_schema::schema;
+
 use crate::error::UserFacingError;
 use crate::request_context::RequestContext;
 use crate::response_context::ResponseContext;
-use crate::schema;
 
 #[derive(cynic::QueryVariables, Debug)]
 pub struct CreateFileArtifactUploadTargetVariables {
@@ -116,6 +117,9 @@ pub struct CreateFileArtifactUploadTargetInput {
     #[cynic(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<cynic::Id>,
     pub filepath: String,
+    /// Short badge-visible title for the artifact (e.g. a recording title).
+    #[cynic(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[cynic(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[cynic(skip_serializing_if = "Option::is_none")]

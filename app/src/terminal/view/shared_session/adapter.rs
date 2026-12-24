@@ -7,21 +7,21 @@ use chrono::{DateTime, Local};
 use markdown_parser::FormattedTextFragment;
 use session_sharing_protocol::common::{ParticipantId, ParticipantList, Role, SessionId};
 use session_sharing_protocol::sharer::SessionSourceType;
-use warp_core::features::FeatureFlag;
+use warp_core::ui::icons::Icon;
+use warp_features::FeatureFlag;
+use warp_server_auth::user_uid::UserUid;
 use warpui::elements::MouseStateHandle;
 use warpui::{AppContext, Element, ModelHandle, ViewContext, ViewHandle};
 
 use super::sharer::Sharer;
 use super::viewer::Viewer;
-use crate::auth::UserUid;
 use crate::banner::{Banner, BannerTextContent};
 use crate::terminal::shared_session::participant_avatar_view::ParticipantAvatarView;
 use crate::terminal::shared_session::presence_manager::PresenceManager;
 use crate::terminal::shared_session::render_util::{
-    participant_avatar_for_selected_block, ParticipantAvatarParams,
+    ParticipantAvatarParams, participant_avatar_for_selected_block,
 };
-use crate::terminal::view::{throttle, TerminalAction, TerminalView};
-use crate::ui_components::icons::Icon;
+use crate::terminal::view::{TerminalAction, TerminalView, throttle};
 
 /// The kind of shared session this is.
 pub enum Kind {
@@ -334,20 +334,19 @@ impl Adapter {
             );
         }
 
-        if let Some(sharer) = self.presence_manager.as_ref(app).get_sharer() {
-            if let Some(mouse_state_handle) = self
+        if let Some(sharer) = self.presence_manager.as_ref(app).get_sharer()
+            && let Some(mouse_state_handle) = self
                 .sharer()
                 .map(|s| s.block_selection_mouse_state_handle.clone())
-            {
-                avatars.insert(
-                    sharer.id().clone(),
-                    participant_avatar_for_selected_block(
-                        ParticipantAvatarParams::new(sharer, is_self_reconnecting),
-                        mouse_state_handle,
-                        app,
-                    ),
-                );
-            }
+        {
+            avatars.insert(
+                sharer.id().clone(),
+                participant_avatar_for_selected_block(
+                    ParticipantAvatarParams::new(sharer, is_self_reconnecting),
+                    mouse_state_handle,
+                    app,
+                ),
+            );
         }
 
         avatars

@@ -1,12 +1,12 @@
-use warpui::elements::MouseStateHandle;
+use warp_core::ui::appearance::Appearance;
 use warpui::Element;
+use warpui::elements::MouseStateHandle;
 
 use super::{
-    render_inline_block_list_banner, InlineBannerButtonState, InlineBannerCloseButton,
-    InlineBannerContent, InlineBannerIcon, InlineBannerStyle, InlineBannerTextButton,
-    InlineBannerTextButtonVariant,
+    InlineBannerButtonState, InlineBannerCloseButton, InlineBannerContent, InlineBannerIcon,
+    InlineBannerStyle, InlineBannerTextButton, InlineBannerTextButtonVariant,
+    render_inline_block_list_banner,
 };
-use crate::appearance::Appearance;
 use crate::terminal::view::TerminalAction;
 
 const AWS_CLI_INSTALL_DOCS_URL: &str =
@@ -83,7 +83,7 @@ pub fn render_aws_cli_not_installed_banner(
             buttons,
             close_button: Some(close_button),
             header_icon: Some(InlineBannerIcon {
-                asset_path: crate::ui_components::icons::Icon::AlertTriangle.into(),
+                asset_path: warp_core::ui::icons::Icon::AlertTriangle.into(),
                 aspect_ratio: 1.0,
                 color_override: None,
             }),

@@ -3,9 +3,10 @@
 //! This is tightly coupled to the pane header so that different overlays (context menus, the
 //! sharing dialog, and so on) are correctly displayed.
 
-use warp_core::features::FeatureFlag;
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::Fill;
+use warp_features::FeatureFlag;
 use warpui::elements::{ConstrainedBox, MouseStateHandle, ParentElement};
 use warpui::platform::Cursor;
 use warpui::ui_components::components::UiComponent;
@@ -17,10 +18,8 @@ use crate::drive::sharing::{ContentEditability, ShareableObject};
 use crate::pane_group::BackingView;
 use crate::server::telemetry::SharingDialogSource;
 use crate::ui_components::buttons::{icon_button, icon_button_with_color};
-use crate::ui_components::icons::Icon;
 
-const UNSHARABLE_CONVERSATION_TOOLTIP: &str =
-    "This conversation cannot be shared because it is not \
+const UNSHARABLE_CONVERSATION_TOOLTIP: &str = "This conversation cannot be shared because it is not \
     stored in the cloud.\nTo sync to cloud and share, enable the setting under Settings > Privacy, \
     and then make another request.";
 
@@ -140,7 +139,12 @@ impl<P: BackingView> PaneHeader<P> {
         source: SharingDialogSource,
         ctx: &mut ViewContext<Self>,
     ) {
-        if !self.is_sharing_dialog_enabled(ctx) || !self.has_shareable_shared_session(ctx) {
+        if !self.is_sharing_dialog_enabled(ctx)
+            || !self
+                .sharing_dialog()
+                .as_ref(ctx)
+                .has_shared_session_link(ctx)
+        {
             return;
         }
 
@@ -157,6 +161,12 @@ impl<P: BackingView> PaneHeader<P> {
             }
         });
         ctx.notify();
+    }
+
+    pub fn refresh_shared_session_link(&mut self, ctx: &mut ViewContext<Self>) {
+        self.sharing_dialog().update(ctx, |dialog, ctx| {
+            dialog.refresh_shared_session_link(ctx);
+        });
     }
 
     fn handle_sharing_dialog_event(

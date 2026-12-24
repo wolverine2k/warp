@@ -31,17 +31,22 @@ mod todos;
 
 use std::collections::{HashMap, HashSet};
 
+use ai::agent::AIAgentCitation;
 use common::get_highlight_ranges_for_find_matches;
 use itertools::Itertools;
 use pathfinder_color::ColorU;
 use settings::Setting as _;
-use warp_core::features::FeatureFlag;
 use warp_core::semantic_selection::SemanticSelection;
-use warp_core::ui::color::contrast::{
-    foreground_color_with_minimum_contrast, MinimumAllowedContrast,
-};
+use warp_core::ui::appearance::Appearance;
 use warp_core::ui::color::Rgb;
+use warp_core::ui::color::contrast::{
+    MinimumAllowedContrast, foreground_color_with_minimum_contrast,
+};
+use warp_core::ui::icons::Icon;
+use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{Fill, WarpTheme};
+use warp_features::FeatureFlag;
+use warp_terminal::model::secrets::ObfuscateSecrets;
 use warpui::elements::{
     Align, Border, Clipped, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Empty,
     Expanded, Flex, FormattedTextElement, Highlight, HighlightedRange, Hoverable,
@@ -56,34 +61,29 @@ use warpui::{AppContext, Element, SingletonEntity, View, ViewContext};
 
 use super::secret_redaction::SecretRedactionState;
 use super::{
-    attachment_names, AIBlock, AIBlockAction, TextLocation,
-    DISPATCHED_REQUESTED_EDIT_KEYMAP_CONTEXT, HAS_PENDING_ACTION,
-    RICH_CONTENT_SECRET_FIRST_CHAR_POSITION_ID,
+    AIBlock, AIBlockAction, DISPATCHED_REQUESTED_EDIT_KEYMAP_CONTEXT, HAS_PENDING_ACTION,
+    RICH_CONTENT_SECRET_FIRST_CHAR_POSITION_ID, TextLocation, attachment_names,
 };
-use crate::ai::agent::{AIAgentCitation, AIAgentInput};
+use crate::ai::agent::AIAgentInput;
+use crate::ai::blocklist::block::DetectedLinksState;
 use crate::ai::blocklist::block::view_impl::comments::address_comment_chips;
 use crate::ai::blocklist::block::view_impl::header::{
-    render_overflow_menu_button, OVERFLOW_BUTTON_SIZE,
+    OVERFLOW_BUTTON_SIZE, render_overflow_menu_button,
 };
-use crate::ai::blocklist::block::{DetectedLinksState, RICH_CONTENT_LINK_FIRST_CHAR_POSITION_ID};
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
 use crate::ai::blocklist::inline_action::inline_action_icons::icon_size;
 use crate::ai::blocklist::model::AIBlockModelHelper;
-use crate::appearance::Appearance;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::settings::{AISettings, InputModeSettings, InputSettings};
 use crate::settings_view::SettingsSection;
+use crate::terminal::TerminalView;
 use crate::terminal::block_list_element::BlockListMenuSource;
 use crate::terminal::grid_renderer::URL_COLOR;
 use crate::terminal::model::blocks::{BlockHeightItem, RemovableBlocklistItem, RichContentItem};
 use crate::terminal::model::rich_content::RichContentType;
-use crate::terminal::model::ObfuscateSecrets;
 use crate::terminal::safe_mode_settings::get_secret_obfuscation_mode;
-use crate::terminal::view::ambient_agent::is_cloud_agent_pre_first_exchange;
 use crate::terminal::view::TerminalAction;
-use crate::terminal::TerminalView;
-use crate::ui_components::blended_colors;
-use crate::ui_components::icons::Icon;
+use crate::terminal::view::ambient_agent::is_cloud_agent_pre_first_exchange;
 use crate::util::link_detection::DetectedLinkType;
 use crate::util::truncation::truncate_from_end;
 use crate::view_components::dropdown::DropdownItemAction;
@@ -171,72 +171,71 @@ fn add_highlights_to_text(
         Highlight::new().with_text_style(TextStyle::new().with_foreground_color(*URL_COLOR));
     let mut highlighted_ranges = vec![];
 
-    if let Some(open_secret_tooltip) = &secret_redaction_state.open_tooltip_location() {
-        if open_secret_tooltip.location == location {
-            text_element = text_element.with_saved_char_position(
-                open_secret_tooltip.secret_range.char_range.start,
-                RICH_CONTENT_SECRET_FIRST_CHAR_POSITION_ID.to_owned(),
-            );
-        }
+    if let Some(open_secret_tooltip) = &secret_redaction_state.open_tooltip_location()
+        && open_secret_tooltip.location == location
+    {
+        text_element = text_element.with_saved_char_position(
+            open_secret_tooltip.secret_range.char_range.start,
+            RICH_CONTENT_SECRET_FIRST_CHAR_POSITION_ID.to_owned(),
+        );
     }
 
     // Add gray + strikethrough styling for all detected secrets when in strikethrough mode
-    if let Some(detected_secrets) = secret_redaction_state.secrets_for_location(&location) {
-        if matches!(
+    if let Some(detected_secrets) = secret_redaction_state.secrets_for_location(&location)
+        && matches!(
             get_secret_obfuscation_mode(app),
             ObfuscateSecrets::Strikethrough
-        ) {
-            for secret_range in detected_secrets.detected_secrets.keys() {
-                // Skip gray styling if this secret is currently hovered or has tooltip open
-                if !secret_redaction_state.is_hovered(&location, secret_range)
-                    && !secret_redaction_state.has_open_tooltip(&location, secret_range)
-                {
-                    let highlight_indices = secret_range.char_range.clone().collect_vec();
-                    if highlight_indices.is_empty() {
-                        continue;
-                    }
-                    highlighted_ranges.push(HighlightedRange {
-                        highlight: create_secret_gray_highlight(),
-                        highlight_indices,
-                    });
+        )
+    {
+        for secret_range in detected_secrets.detected_secrets.keys() {
+            // Skip gray styling if this secret is currently hovered or has tooltip open
+            if !secret_redaction_state.is_hovered(&location, secret_range)
+                && !secret_redaction_state.has_open_tooltip(&location, secret_range)
+            {
+                let highlight_indices = secret_range.char_range.clone().collect_vec();
+                if highlight_indices.is_empty() {
+                    continue;
                 }
+                highlighted_ranges.push(HighlightedRange {
+                    highlight: create_secret_gray_highlight(),
+                    highlight_indices,
+                });
             }
         }
     }
 
     // If we have an open tooltip, that secret should be highlighted.
-    if let Some(open_secret_tooltip) = &secret_redaction_state.open_tooltip_location() {
-        if open_secret_tooltip.location == location {
-            let highlight_indices = open_secret_tooltip
-                .secret_range
-                .char_range
-                .clone()
-                .collect_vec();
-            if !highlight_indices.is_empty() {
-                highlighted_ranges.push(HighlightedRange {
-                    highlight: secret_hover_click_highlight,
-                    highlight_indices,
-                });
-            }
+    if let Some(open_secret_tooltip) = &secret_redaction_state.open_tooltip_location()
+        && open_secret_tooltip.location == location
+    {
+        let highlight_indices = open_secret_tooltip
+            .secret_range
+            .char_range
+            .clone()
+            .collect_vec();
+        if !highlight_indices.is_empty() {
+            highlighted_ranges.push(HighlightedRange {
+                highlight: secret_hover_click_highlight,
+                highlight_indices,
+            });
         }
     }
     // Also highlight any currently hovered secret if it's different.
-    if let Some(currently_hovered_secret) = &secret_redaction_state.hovered_location() {
-        if currently_hovered_secret.location == location
-            && secret_redaction_state.hovered_location()
-                != secret_redaction_state.open_tooltip_location()
-        {
-            let highlight_indices = currently_hovered_secret
-                .secret_range
-                .char_range
-                .clone()
-                .collect_vec();
-            if !highlight_indices.is_empty() {
-                highlighted_ranges.push(HighlightedRange {
-                    highlight: secret_hover_click_highlight,
-                    highlight_indices,
-                });
-            }
+    if let Some(currently_hovered_secret) = &secret_redaction_state.hovered_location()
+        && currently_hovered_secret.location == location
+        && secret_redaction_state.hovered_location()
+            != secret_redaction_state.open_tooltip_location()
+    {
+        let highlight_indices = currently_hovered_secret
+            .secret_range
+            .char_range
+            .clone()
+            .collect_vec();
+        if !highlight_indices.is_empty() {
+            highlighted_ranges.push(HighlightedRange {
+                highlight: secret_hover_click_highlight,
+                highlight_indices,
+            });
         }
     }
 
@@ -247,35 +246,33 @@ fn add_highlights_to_text(
 
         // Link highlighting.
         // If we have an open tooltip, that link should be highlighted.
-        if let Some(open_link_tooltip) = &detected_links_state.link_location_open_tooltip {
-            if open_link_tooltip.location == location {
-                let highlight_indices = open_link_tooltip.link_range.clone().collect_vec();
-                if !highlight_indices.is_empty() {
-                    highlighted_ranges.push(HighlightedRange {
-                        highlight: link_highlight,
-                        highlight_indices,
-                    });
-                }
-                text_element = text_element.with_saved_char_position(
-                    open_link_tooltip.link_range.start,
-                    RICH_CONTENT_LINK_FIRST_CHAR_POSITION_ID.to_owned(),
-                );
+        if let Some(open_link_tooltip) = &detected_links_state.link_location_open_tooltip
+            && open_link_tooltip.location == location
+        {
+            let highlight_indices = open_link_tooltip.link_range.clone().collect_vec();
+            if !highlight_indices.is_empty() {
+                highlighted_ranges.push(HighlightedRange {
+                    highlight: link_highlight,
+                    highlight_indices,
+                });
             }
+            text_element = text_element.with_saved_char_position(
+                open_link_tooltip.link_range.start,
+                detected_links_state.resolved_tooltip_position_id(),
+            );
         }
         // Also highlight any currently hovered link if it's different.
         if let Some(currently_hovered_link) = &detected_links_state.currently_hovered_link_location
+            && currently_hovered_link.location == location
+            && detected_links_state.currently_hovered_link_location
+                != detected_links_state.link_location_open_tooltip
         {
-            if currently_hovered_link.location == location
-                && detected_links_state.currently_hovered_link_location
-                    != detected_links_state.link_location_open_tooltip
-            {
-                let highlight_indices = currently_hovered_link.link_range.clone().collect_vec();
-                if !highlight_indices.is_empty() {
-                    highlighted_ranges.push(HighlightedRange {
-                        highlight: link_highlight,
-                        highlight_indices,
-                    });
-                }
+            let highlight_indices = currently_hovered_link.link_range.clone().collect_vec();
+            if !highlight_indices.is_empty() {
+                highlighted_ranges.push(HighlightedRange {
+                    highlight: link_highlight,
+                    highlight_indices,
+                });
             }
         }
 
@@ -477,21 +474,19 @@ pub(crate) fn add_highlights_to_rich_text(
                             link_highlight_location = None;
                         }
 
-                        if let Some(link_location) = link_highlight_location {
-                            if link_location.location == location
-                                && link_location.link_range == *range
-                            {
-                                let hover_highlight =
-                                    if matches!(link.link, DetectedLinkType::Url(_)) {
-                                        url_hover_click_highlight
-                                    } else {
-                                        file_hover_click_highlight
-                                    };
-                                return Some(HighlightedRange {
-                                    highlight_indices,
-                                    highlight: hover_highlight,
-                                });
-                            }
+                        if let Some(link_location) = link_highlight_location
+                            && link_location.location == location
+                            && link_location.link_range == *range
+                        {
+                            let hover_highlight = if matches!(link.link, DetectedLinkType::Url(_)) {
+                                url_hover_click_highlight
+                            } else {
+                                file_hover_click_highlight
+                            };
+                            return Some(HighlightedRange {
+                                highlight_indices,
+                                highlight: hover_highlight,
+                            });
                         }
 
                         if matches!(link.link, DetectedLinkType::Url(_)) {
@@ -506,47 +501,27 @@ pub(crate) fn add_highlights_to_rich_text(
                     .collect_vec();
             }
 
-            if let Some(open_link_tooltip) = &detected_links_state.link_location_open_tooltip {
-                if open_link_tooltip.location == location {
-                    formatted_text_element = formatted_text_element.with_saved_glyph_position(
-                        open_link_tooltip.link_range.start,
-                        i,
-                        RICH_CONTENT_LINK_FIRST_CHAR_POSITION_ID.to_owned(),
-                    );
-                }
-            }
-        }
-
-        if let Some(open_secret_tooltip) = &secret_redaction_state.open_tooltip_location() {
-            if open_secret_tooltip.location == location {
-                formatted_text_element = formatted_text_element.with_saved_glyph_position(
-                    open_secret_tooltip.secret_range.char_range.start,
-                    i,
-                    RICH_CONTENT_SECRET_FIRST_CHAR_POSITION_ID.to_owned(),
-                );
-                if !is_selecting {
-                    let highlight_indices = open_secret_tooltip
-                        .secret_range
-                        .char_range
-                        .clone()
-                        .collect_vec();
-                    if !highlight_indices.is_empty() {
-                        style_ranges.push(HighlightedRange {
-                            highlight_indices,
-                            highlight: secret_hover_click_highlight,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Also highlight any currently hovered secret if it's different.
-        if let Some(currently_hovered_secret) = &secret_redaction_state.hovered_location() {
-            if currently_hovered_secret.location == location
-                && secret_redaction_state.hovered_location()
-                    != secret_redaction_state.open_tooltip_location()
+            if let Some(open_link_tooltip) = &detected_links_state.link_location_open_tooltip
+                && open_link_tooltip.location == location
             {
-                let highlight_indices = currently_hovered_secret
+                formatted_text_element = formatted_text_element.with_saved_glyph_position(
+                    open_link_tooltip.link_range.start,
+                    i,
+                    detected_links_state.resolved_tooltip_position_id(),
+                );
+            }
+        }
+
+        if let Some(open_secret_tooltip) = &secret_redaction_state.open_tooltip_location()
+            && open_secret_tooltip.location == location
+        {
+            formatted_text_element = formatted_text_element.with_saved_glyph_position(
+                open_secret_tooltip.secret_range.char_range.start,
+                i,
+                RICH_CONTENT_SECRET_FIRST_CHAR_POSITION_ID.to_owned(),
+            );
+            if !is_selecting {
+                let highlight_indices = open_secret_tooltip
                     .secret_range
                     .char_range
                     .clone()
@@ -560,26 +535,44 @@ pub(crate) fn add_highlights_to_rich_text(
             }
         }
 
+        // Also highlight any currently hovered secret if it's different.
+        if let Some(currently_hovered_secret) = &secret_redaction_state.hovered_location()
+            && currently_hovered_secret.location == location
+            && secret_redaction_state.hovered_location()
+                != secret_redaction_state.open_tooltip_location()
+        {
+            let highlight_indices = currently_hovered_secret
+                .secret_range
+                .char_range
+                .clone()
+                .collect_vec();
+            if !highlight_indices.is_empty() {
+                style_ranges.push(HighlightedRange {
+                    highlight_indices,
+                    highlight: secret_hover_click_highlight,
+                });
+            }
+        }
+
         // Add gray + strikethrough styling for all detected secrets in rich text
         if matches!(
             get_secret_obfuscation_mode(app),
             ObfuscateSecrets::Strikethrough
-        ) {
-            if let Some(detected_secrets) = secret_redaction_state.secrets_for_location(&location) {
-                for secret_range in detected_secrets.detected_secrets.keys() {
-                    // Skip gray styling if this secret is currently hovered or has tooltip open
-                    if !secret_redaction_state.is_hovered(&location, secret_range)
-                        && !secret_redaction_state.has_open_tooltip(&location, secret_range)
-                    {
-                        let highlight_indices = secret_range.char_range.clone().collect_vec();
-                        if highlight_indices.is_empty() {
-                            continue;
-                        }
-                        style_ranges.push(HighlightedRange {
-                            highlight: create_secret_gray_highlight(),
-                            highlight_indices,
-                        });
+        ) && let Some(detected_secrets) = secret_redaction_state.secrets_for_location(&location)
+        {
+            for secret_range in detected_secrets.detected_secrets.keys() {
+                // Skip gray styling if this secret is currently hovered or has tooltip open
+                if !secret_redaction_state.is_hovered(&location, secret_range)
+                    && !secret_redaction_state.has_open_tooltip(&location, secret_range)
+                {
+                    let highlight_indices = secret_range.char_range.clone().collect_vec();
+                    if highlight_indices.is_empty() {
+                        continue;
                     }
+                    style_ranges.push(HighlightedRange {
+                        highlight: create_secret_gray_highlight(),
+                        highlight_indices,
+                    });
                 }
             }
         }
@@ -678,6 +671,15 @@ pub fn render_citation(
             let name = url.clone();
             (Some(icon), name)
         }
+        AIAgentCitation::AgentMemory { content, .. } => {
+            let icon = Icon::Cognition.to_warpui_icon(theme.foreground()).finish();
+            let name = if content.is_empty() {
+                String::from("Memory")
+            } else {
+                content.clone()
+            };
+            (Some(icon), name)
+        }
     };
 
     // Shorten the name to 30 chars.
@@ -708,7 +710,7 @@ pub fn render_citation(
     let chip = Container::new(row.finish())
         .with_uniform_padding(padding)
         .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
-        .with_background(blended_colors::neutral_3(theme))
+        .with_background(internal_colors::neutral_3(theme))
         .finish();
     let citation_clone = citation.clone();
     Some(
@@ -747,7 +749,7 @@ where
                         appearance.ui_font_family(),
                         appearance.monospace_font_size() - 1.,
                     )
-                    .with_color(blended_colors::text_sub(theme, theme.surface_1()))
+                    .with_color(internal_colors::text_sub(theme, theme.surface_1()))
                     .with_selectable(false)
                     .finish(),
                 )
@@ -772,7 +774,7 @@ where
                                     ctx.dispatch_typed_action(
                                         WorkspaceAction::ShowSettingsPageWithSearch {
                                             search_query: "Autonomy".to_string(),
-                                            section: Some(SettingsSection::AI),
+                                            section: Some(SettingsSection::WarpAgent),
                                         },
                                     );
                                 })),
@@ -827,7 +829,7 @@ pub fn render_autonomy_checkbox_setting_speedbump_footer(
                     appearance.ui_font_family(),
                     appearance.monospace_font_size() - 1.,
                 )
-                .with_color(blended_colors::text_sub(theme, theme.surface_1()))
+                .with_color(internal_colors::text_sub(theme, theme.surface_1()))
                 .with_selectable(false)
                 .finish(),
             )
@@ -1002,6 +1004,10 @@ impl View for AIBlock {
                     user_display_name: &avatar_display_name,
                     profile_image_path: profile_image_path.as_ref(),
                     avatar_color,
+                    query_sent_at: self.query_sent_at(app),
+                    query_timestamp_tooltip_handle: &self
+                        .state_handles
+                        .query_timestamp_tooltip_handle,
                     query_and_index: Some((&query_for_display, input_index)),
                     query_prefix_highlight_len,
                     detected_links_state: &self.detected_links_state,
@@ -1020,6 +1026,8 @@ impl View for AIBlock {
                             state: &self.find_state,
                         },
                     ),
+                    is_agent_transcript_navigation_target: self
+                        .is_agent_transcript_navigation_target(),
                 },
                 app,
             ) {
@@ -1082,6 +1090,8 @@ impl View for AIBlock {
                 state_handles: &self.state_handles,
                 action_buttons: &self.action_buttons,
                 view_screenshot_buttons: &self.view_screenshot_buttons,
+                open_recording_buttons: &self.open_recording_buttons,
+                has_recording_related_actions: self.has_recording_related_actions,
                 action_model: &self.action_model,
                 active_session: &self.active_session,
                 editor_views: &self.code_editor_views,
@@ -1126,6 +1136,8 @@ impl View for AIBlock {
                 current_todo_list: self.current_todo_list(app),
                 finish_reason: self.finish_reason.as_ref(),
                 is_usage_footer_expanded: self.is_usage_footer_expanded,
+                is_turn_panel_expanded: self.is_turn_panel_expanded,
+                turn_panel_view: self.turn_panel_view.as_ref(),
                 shared_session_status: &shared_session_status,
                 terminal_view_id: self.terminal_view_id,
                 is_conversation_transcript_viewer,
@@ -1133,6 +1145,9 @@ impl View for AIBlock {
                 is_cloud_agent_context,
                 aws_bedrock_credentials_error_view: self
                     .aws_bedrock_credentials_error_view
+                    .as_ref(),
+                gemini_enterprise_credentials_error_view: self
+                    .gemini_enterprise_credentials_error_view
                     .as_ref(),
                 imported_comments: &self.imported_comments,
                 run_agents_card_views: &self.run_agents_card_views,
@@ -1226,7 +1241,7 @@ impl View for AIBlock {
             });
         let should_add_top_padding = contains_user_query_and_is_not_pin_to_top
             || renders_below_requested_command_view
-            || (!is_previous_blocklist_item_ai_block && !self.is_passive_conversation(app));
+            || (!is_previous_blocklist_item_ai_block && !self.is_passive_conversation());
 
         if should_add_top_padding {
             content = content.with_padding_top(CONTENT_VERTICAL_PADDING);
@@ -1380,7 +1395,6 @@ impl AIAgentInput {
             | AIAgentInput::TriggerPassiveSuggestion { .. }
             | AIAgentInput::CreateNewProject { .. }
             | AIAgentInput::CloneRepository { .. }
-            | AIAgentInput::FetchReviewComments { .. }
             | AIAgentInput::SummarizeConversation { .. }
             | AIAgentInput::InvokeSkill { .. }
             | AIAgentInput::StartFromAmbientRunPrompt { .. }
@@ -1388,7 +1402,8 @@ impl AIAgentInput {
             | AIAgentInput::MessagesReceivedFromAgents { .. }
             | AIAgentInput::EventsFromAgents { .. }
             | AIAgentInput::PassiveSuggestionResult { .. }
-            | AIAgentInput::OrchestrationConfigUpdate { .. } => None,
+            | AIAgentInput::OrchestrationConfigUpdate { .. }
+            | AIAgentInput::AgentWake => None,
         }
     }
 }

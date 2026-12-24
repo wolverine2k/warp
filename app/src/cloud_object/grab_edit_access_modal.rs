@@ -1,3 +1,4 @@
+use warp_core::ui::appearance::Appearance;
 use warpui::elements::{Container, Element, MouseStateHandle, Text};
 use warpui::fonts::{Properties, Style, Weight};
 use warpui::platform::Cursor;
@@ -5,9 +6,8 @@ use warpui::ui_components::button::ButtonVariant;
 use warpui::ui_components::components::UiComponent;
 use warpui::{AppContext, Entity, SingletonEntity, TypedActionView, View, ViewContext};
 
-use crate::appearance::Appearance;
 use crate::ui_components::buttons::close_button;
-use crate::ui_components::dialog::{dialog_styles, Dialog};
+use crate::ui_components::dialog::{Dialog, dialog_styles};
 
 const EDIT_ANYWAY_CTA_LABEL: &str = "Edit anyway";
 const CANCEL_CTA_LABEL: &str = "Cancel";

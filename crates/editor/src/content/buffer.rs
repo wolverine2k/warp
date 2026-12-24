@@ -847,7 +847,7 @@ impl Buffer {
         selection_model: ModelHandle<BufferSelectionModel>,
         ctx: &mut ModelContext<Self>,
     ) -> Self {
-        let parse_fn = if warp_core::features::FeatureFlag::MarkdownTables.is_enabled() {
+        let parse_fn = if warp_features::FeatureFlag::MarkdownTables.is_enabled() {
             parse_markdown_with_gfm_tables
         } else {
             parse_markdown
@@ -887,7 +887,7 @@ impl Buffer {
         selection_model: ModelHandle<BufferSelectionModel>,
         ctx: &mut ModelContext<Self>,
     ) -> Result<Self, ipynb_parser::IpynbError> {
-        let gfm_tables = warp_core::features::FeatureFlag::MarkdownTables.is_enabled();
+        let gfm_tables = warp_features::FeatureFlag::MarkdownTables.is_enabled();
         let formatted_text = ipynb_parser::ipynb_to_formatted_text(ipynb, gfm_tables)?;
         Ok(Self::from_formatted_text(
             formatted_text,
@@ -999,10 +999,10 @@ impl Buffer {
                     new_end_point,
                 }],
                 old_offset,
-                new_lines: self.styled_blocks_in_range(
+                new_lines: Arc::new(self.styled_blocks_in_range(
                     CharOffset::from(1)..self.max_charoffset(),
                     StyledBlockBoundaryBehavior::Exclusive,
-                ),
+                )),
             }),
             anchor_updates,
         }
@@ -1229,7 +1229,7 @@ impl Buffer {
         if line_text.trim().is_empty() {
             line_start
         } else {
-            self.indented_line_start(offset).unwrap_or(line_start)
+            LineIndentation::from_line_start(self, line_start).first_character()
         }
     }
 
@@ -2604,7 +2604,9 @@ impl Buffer {
                 new_end_point: full_points.end,
             }],
             old_offset: range.clone(),
-            new_lines: self.styled_blocks_in_range(range, StyledBlockBoundaryBehavior::Exclusive),
+            new_lines: Arc::new(
+                self.styled_blocks_in_range(range, StyledBlockBoundaryBehavior::Exclusive),
+            ),
         }
     }
 
@@ -4869,8 +4871,9 @@ impl Buffer {
                 // the offset we take as the parameter is right before the block item
                 // marker.
                 old_offset: old_range.clone(),
-                new_lines: self
-                    .styled_blocks_in_range(old_range, StyledBlockBoundaryBehavior::Exclusive),
+                new_lines: Arc::new(
+                    self.styled_blocks_in_range(old_range, StyledBlockBoundaryBehavior::Exclusive),
+                ),
             }),
             ..Default::default()
         }
@@ -5007,8 +5010,9 @@ impl Buffer {
                     new_end_point,
                 }],
                 old_offset: old_range.clone(),
-                new_lines: self
-                    .styled_blocks_in_range(old_range, StyledBlockBoundaryBehavior::Exclusive),
+                new_lines: Arc::new(
+                    self.styled_blocks_in_range(old_range, StyledBlockBoundaryBehavior::Exclusive),
+                ),
             }),
             anchor_updates: vec![],
         }
@@ -5089,8 +5093,9 @@ impl Buffer {
                     new_end_point,
                 }],
                 old_offset: old_range,
-                new_lines: self
-                    .styled_blocks_in_range(new_range, StyledBlockBoundaryBehavior::Exclusive),
+                new_lines: Arc::new(
+                    self.styled_blocks_in_range(new_range, StyledBlockBoundaryBehavior::Exclusive),
+                ),
             }),
             anchor_updates: vec![anchor_update],
         }
@@ -5208,10 +5213,10 @@ impl Buffer {
             delta: Some(EditDelta {
                 precise_deltas,
                 old_offset: undo_item.replacement_range.old_range,
-                new_lines: self.styled_blocks_in_range(
+                new_lines: Arc::new(self.styled_blocks_in_range(
                     undo_item.replacement_range.new_range,
                     StyledBlockBoundaryBehavior::Exclusive,
-                ),
+                )),
             }),
             anchor_updates,
         }
@@ -5257,10 +5262,10 @@ impl Buffer {
             delta: Some(EditDelta {
                 precise_deltas,
                 old_offset: undo_item.replacement_range.old_range,
-                new_lines: self.styled_blocks_in_range(
+                new_lines: Arc::new(self.styled_blocks_in_range(
                     undo_item.replacement_range.new_range,
                     StyledBlockBoundaryBehavior::Exclusive,
-                ),
+                )),
             }),
             anchor_updates,
         }

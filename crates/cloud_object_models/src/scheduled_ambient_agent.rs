@@ -7,6 +7,7 @@ use cloud_objects::ids::GenericStringObjectId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use warp_cli::agent::Harness;
 
+use crate::cloud_environment::SourceRepo;
 use crate::{JsonModel, JsonSerializer};
 
 /// Runtime configuration snapshot for agent execution.
@@ -17,6 +18,8 @@ use crate::{JsonModel, JsonSerializer};
 /// (e.g. `model_id` instead of `base_model_id`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentConfigSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental: Option<serde_json::Map<String, serde_json::Value>>,
     /// Config name for searchability/traceability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -70,6 +73,10 @@ pub struct AgentConfigSnapshot {
     /// BYOP model ID used for remote conversation compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_model_id: Option<String>,
+    /// Extra repositories the worker should clone in addition to the environment's repos.
+    /// This is server-populated for per-task sources such as a GitHub webhook's origin repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_source_repos: Option<Vec<SourceRepo>>,
 }
 
 /// Configuration for a third-party execution harness.
@@ -141,12 +148,15 @@ pub struct HarnessAuthSecretsConfig {
     /// Name of a managed secret containing BYOP provider credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byop_auth_secret_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_auth_secret_name: Option<String>,
 }
 
 impl AgentConfigSnapshot {
     /// Returns true if this config is empty (no options are set).
     pub fn is_empty(&self) -> bool {
         let Self {
+            experimental,
             name,
             environment_id,
             runner_id,
@@ -163,9 +173,11 @@ impl AgentConfigSnapshot {
             byop_api_type,
             compaction_model_provider_id,
             compaction_model_id,
+            additional_source_repos,
         } = self;
 
-        name.is_none()
+        experimental.is_none()
+            && name.is_none()
             && environment_id.is_none()
             && runner_id.is_none()
             && model_id.is_none()
@@ -181,6 +193,7 @@ impl AgentConfigSnapshot {
             && byop_api_type.is_none()
             && compaction_model_provider_id.is_none()
             && compaction_model_id.is_none()
+            && additional_source_repos.is_none()
     }
 }
 
@@ -234,3 +247,7 @@ pub type ServerScheduledAmbientAgent =
     GenericServerObject<GenericStringObjectId, CloudScheduledAmbientAgentModel>;
 
 pub type AgentConfigMap = HashMap<String, serde_json::Value>;
+
+#[cfg(test)]
+#[path = "scheduled_ambient_agent_tests.rs"]
+mod tests;

@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use parking_lot::FairMutex;
 use pathfinder_geometry::vector::Vector2F;
+use warp_terminal::event_listener::ChannelEventListener;
 use warpui::{AppContext, ModelHandle, SingletonEntity, ViewHandle, WindowId};
 
-use super::event_listener::ChannelEventListener;
 use super::model::session::Sessions;
 use super::model_events::ModelEventDispatcher;
+use super::terminal_manager::BlockSpacing;
 use super::{ShellLaunchState, TerminalManager, TerminalModel, TerminalView};
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::blocklist::SerializedBlockListItem;
@@ -48,6 +49,7 @@ impl MockTerminalManager {
             initial_size,
             channel_event_proxy,
             shell_state,
+            BlockSpacing::for_gui(ctx),
             ctx,
         );
         let colors = model.colors();
@@ -137,12 +139,12 @@ impl TerminalManager for MockTerminalManager {
 
 #[cfg(test)]
 mod testing {
+    use warp_terminal::shell::{ShellName, ShellType};
     use warpui::platform::WindowStyle;
     use warpui::{App, Element, SingletonEntity};
 
     use super::*;
     use crate::server::server_api::ServerApiProvider;
-    use crate::terminal::shell::{ShellName, ShellType};
     use crate::terminal::ShellLaunchState;
 
     struct TerminalRootView {

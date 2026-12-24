@@ -8,7 +8,10 @@
 //! marked as disconnected if it is not currently connected, then a
 //! "Custom host…" entry.
 
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::Fill;
+use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
     Border, ChildAnchor, ChildView, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
     Expanded, Flex, Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement,
@@ -24,16 +27,13 @@ use crate::ai::blocklist::inline_action::orchestration_controls::{
     self as oc, ORCHESTRATION_PICKER_BORDER_WIDTH, ORCHESTRATION_PICKER_FONT_SIZE,
     ORCHESTRATION_PICKER_HEIGHT, ORCHESTRATION_PICKER_RADIUS, ORCHESTRATION_WARP_WORKER_HOST,
 };
-use crate::appearance::Appearance;
 use crate::editor::{
     EditorView, Event as EditorEvent, PropagateAndNoOpNavigationKeys, SingleLineEditorOptions,
     TextOptions,
 };
 use crate::menu::{MenuItem, MenuItemFields};
-use crate::ui_components::blended_colors;
-use crate::ui_components::icons::Icon;
 use crate::view_components::dropdown::{
-    Dropdown, DropdownAction, DropdownEvent, DropdownStyle, DROPDOWN_PADDING,
+    DROPDOWN_PADDING, Dropdown, DropdownAction, DropdownEvent, DropdownStyle,
 };
 
 // ── Public API types ────────────────────────────────────────────────
@@ -327,10 +327,8 @@ impl HostPicker {
         match event {
             EditorEvent::Enter => self.commit_custom(ctx),
             EditorEvent::Escape => self.cancel_custom(ctx),
-            EditorEvent::Blurred => {
-                if self.is_custom_mode {
-                    self.commit_custom(ctx);
-                }
+            EditorEvent::Blurred if self.is_custom_mode => {
+                self.commit_custom(ctx);
             }
             _ => {}
         }
@@ -387,7 +385,7 @@ impl HostPicker {
 
     fn render_cancel_button(&self, appearance: &Appearance) -> Box<dyn Element> {
         let theme = appearance.theme();
-        let icon_fill = Fill::Solid(blended_colors::text_disabled(theme, theme.surface_1()));
+        let icon_fill = Fill::Solid(internal_colors::text_disabled(theme, theme.surface_1()));
         let mouse_state = self.clear_mouse_state.clone();
         Hoverable::new(mouse_state, move |_| {
             ConstrainedBox::new(
@@ -461,21 +459,20 @@ pub(crate) fn build_menu_items(
         ));
         known_slugs.push(slug.to_string());
     }
-    if let Some(slug) = recent_host {
-        if !known_slugs
+    if let Some(slug) = recent_host
+        && !known_slugs
             .iter()
             .any(|known| known.eq_ignore_ascii_case(slug))
-        {
-            // Recent hosts render as plain slugs; only the workspace
-            // default carries a default badge. If the recent host is not in
-            // the connected set, keep it selectable but make the disconnected
-            // state explicit.
-            items.push(menu_item_for_known(
-                slug,
-                Some(DISCONNECTED_BADGE),
-                InternalAction::SelectKnown(slug.to_string()),
-            ));
-        }
+    {
+        // Recent hosts render as plain slugs; only the workspace
+        // default carries a default badge. If the recent host is not in
+        // the connected set, keep it selectable but make the disconnected
+        // state explicit.
+        items.push(menu_item_for_known(
+            slug,
+            Some(DISCONNECTED_BADGE),
+            InternalAction::SelectKnown(slug.to_string()),
+        ));
     }
     items.push(MenuItem::Item(
         MenuItemFields::new(CUSTOM_HOST_LABEL).with_on_select_action(

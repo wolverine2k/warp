@@ -1,9 +1,16 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use ::settings::Setting;
+use cloud_object_client::ObjectActionType;
+use cloud_object_models::Argument;
+use cloud_objects::ids::SyncId;
 use string_offset::CharOffset;
-use warp_core::features::FeatureFlag;
-use warp_core::settings::Setting;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::color::coloru_with_opacity;
+use warp_core::ui::icons;
+use warp_errors::report_error;
+use warp_features::FeatureFlag;
 use warpui::color::ColorU;
 use warpui::elements::{
     self, Align, Border, Clipped, ClippedScrollStateHandle, ClippedScrollable, ConstrainedBox,
@@ -24,23 +31,18 @@ use warpui::{
 };
 
 use super::command_parser::{
-    compute_workflow_display_data, WorkflowArgumentIndex, WorkflowDisplayData,
+    WorkflowArgumentIndex, WorkflowDisplayData, compute_workflow_display_data,
 };
-use super::workflow::Argument;
 use super::workflow_view::env_var_selector::{EnvVarSelector, EnvVarSelectorEvent};
 use super::{AIWorkflowOrigin, CloudWorkflow};
 use crate::ai::blocklist::ai_brand_color;
-use crate::appearance::Appearance;
-use crate::cloud_object::model::actions::{ObjectActionType, ObjectActions};
 use crate::cloud_object::CloudObjectMetadataExt;
-use crate::server::ids::SyncId;
+use crate::cloud_object::model::actions::ObjectActions;
 use crate::settings::InputModeSettings;
 use crate::terminal::block_list_viewport::InputMode;
 use crate::terminal::input::InputAction;
 use crate::terminal::view::TerminalAction;
 use crate::ui_components::buttons::icon_button;
-use crate::ui_components::icons;
-use crate::util::color::coloru_with_opacity;
 use crate::view_components::FilterableDropdownOrientation;
 use crate::workflows::WorkflowType;
 use crate::workspace::WorkspaceAction;
@@ -94,10 +96,9 @@ impl SelectedWorkflowState {
         if *index < *self.num_arguments {
             self.currently_selected_argument = index;
         } else {
-            log::error!(
-                "Tried to set the argument index to {:?} but the len is {:?}",
-                *index,
-                *self.num_arguments
+            report_error!(
+                "Tried to set the argument index beyond the number of arguments",
+                extra: { "index" => ?*index, "len" => ?*self.num_arguments }
             );
         }
     }
@@ -658,14 +659,14 @@ impl WorkflowsMoreInfoView {
             appearance,
         )];
 
-        if let Some(workflow_source) = workflow.source_url() {
-            if !workflow_source.is_empty() {
-                title_line.push(WorkflowsMoreInfoView::render_workflow_source(
-                    self,
-                    workflow_source.to_string(),
-                    appearance,
-                ));
-            }
+        if let Some(workflow_source) = workflow.source_url()
+            && !workflow_source.is_empty()
+        {
+            title_line.push(WorkflowsMoreInfoView::render_workflow_source(
+                self,
+                workflow_source.to_string(),
+                appearance,
+            ));
         }
 
         let collapse_button = self.render_collapse_button(appearance);
@@ -772,12 +773,11 @@ impl WorkflowsMoreInfoView {
 
         let mut children = vec![workflow_container];
 
-        if self.workflow.should_show_env_var_selection() {
-            if let Some(environment_variables_selection) =
+        if self.workflow.should_show_env_var_selection()
+            && let Some(environment_variables_selection) =
                 self.render_environment_variables_selection(appearance, app)
-            {
-                children.push(Clipped::new(environment_variables_selection).finish());
-            }
+        {
+            children.push(Clipped::new(environment_variables_selection).finish());
         }
 
         if !self.show_shift_tab_treatment {

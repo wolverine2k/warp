@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use ai::skills::{get_provider_for_path, ParsedSkill, SkillProvider, SkillReference, SkillScope};
+use ai::skills::{ParsedSkill, SkillProvider, SkillReference, SkillScope, get_provider_for_path};
 use repo_metadata::repositories::DetectedRepositories;
 use repo_metadata::{DirectoryWatcher, RepoMetadataModel};
 use tempfile::TempDir;
 use warp_core::channel::ChannelState;
-use warp_core::features::FeatureFlag;
+use warp_core::execution_mode::{AppExecutionMode, ExecutionMode};
+use warp_features::FeatureFlag;
 use warp_util::host_id::HostId;
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warp_util::remote_path::RemotePath;
@@ -164,6 +165,215 @@ fn get_skills_for_working_directory_scopes_subdirectory_skills() {
 }
 
 #[test]
+fn deleting_home_directory_preserves_skills_registered_outside_it() {
+    App::test((), |mut app| async move {
+        app.add_singleton_model(DirectoryWatcher::new);
+        app.add_singleton_model(AISettings::new_with_defaults);
+        app.add_singleton_model(|_| DetectedRepositories::default());
+        app.add_singleton_model(RepoMetadataModel::new);
+        app.add_singleton_model(HomeDirectoryWatcher::new_for_test);
+        app.add_singleton_model(WarpManagedPathsWatcher::new_for_testing);
+        let handle = app.add_singleton_model(SkillManager::new);
+        let home = dirs::home_dir().unwrap();
+        let external_path =
+            LocalOrRemotePath::Local(home.parent().unwrap().join("external-selected/SKILL.md"));
+        let home_dir = LocalOrRemotePath::Local(home);
+        let home_path = home_dir.join(".agents/skills/personal/SKILL.md");
+        let external = ParsedSkill {
+            name: "selected".into(),
+            description: "selected".into(),
+            content: "selected".into(),
+            path: external_path.clone(),
+            line_range: None,
+            provider: SkillProvider::Agents,
+            scope: SkillScope::Home,
+        };
+        handle.update(&mut app, |manager, _| {
+            manager.add_home_tier_skills(vec![
+                external,
+                ParsedSkill {
+                    name: "personal".into(),
+                    description: "personal".into(),
+                    content: "personal".into(),
+                    path: home_path.clone(),
+                    line_range: None,
+                    provider: SkillProvider::Agents,
+                    scope: SkillScope::Home,
+                },
+            ]);
+            manager.handle_path_deleted(&home_dir);
+        });
+        handle.read(&app, |manager, ctx| {
+            assert!(manager.skill_by_path(&home_path).is_none());
+            assert!(manager.skill_paths_by_name("personal").is_empty());
+            assert!(manager.skill_by_path(&external_path).is_some());
+            assert_eq!(manager.skill_paths_by_name("selected"), vec![external_path]);
+            let skills = manager.get_skills_for_working_directory(None, ctx);
+            assert_eq!(skills.len(), 1);
+            assert_eq!(skills[0].name, "selected");
+        });
+    });
+}
+
+/// Cloud runs scope project skills with the same ancestor rule as local sessions, falling back to
+/// the harness working directory until a live cwd exists; selected global skills ride the home
+/// tier so they stay listed from every cwd without widening the project scope.
+#[test]
+fn cloud_skill_scope_uses_fallback_cwd_and_home_tier_global_skills() {
+    App::test((), |mut app| async move {
+        app.add_singleton_model(DirectoryWatcher::new);
+        app.add_singleton_model(AISettings::new_with_defaults);
+        app.add_singleton_model(|_| DetectedRepositories::default());
+        app.add_singleton_model(RepoMetadataModel::new);
+        app.add_singleton_model(HomeDirectoryWatcher::new_for_test);
+        app.add_singleton_model(WarpManagedPathsWatcher::new_for_testing);
+        let handle = app.add_singleton_model(SkillManager::new);
+        let temp = TempDir::new().unwrap();
+        let workspace_dir = dunce::canonicalize(temp.path()).unwrap();
+        let workspace = LocalOrRemotePath::Local(workspace_dir.clone());
+        let repo = workspace.join("repo");
+        let nested = repo.join("nested");
+        let nested_path = nested.join(".agents/skills/nested/SKILL.md");
+        let selected_path = workspace.join("global/.agents/skills/selected/SKILL.md");
+        let skill = |name: &str, path: LocalOrRemotePath, scope| ParsedSkill {
+            name: name.into(),
+            description: name.into(),
+            content: name.into(),
+            path,
+            line_range: None,
+            provider: SkillProvider::Agents,
+            scope,
+        };
+        handle.update(&mut app, |manager, _| {
+            manager.set_cloud_working_dir(workspace_dir.join("repo"));
+            manager.handle_skills_added(vec![
+                skill(
+                    "root",
+                    repo.join(".agents/skills/root/SKILL.md"),
+                    SkillScope::Project,
+                ),
+                skill("nested", nested_path.clone(), SkillScope::Project),
+                skill(
+                    "unselected",
+                    workspace.join("global/.agents/skills/unselected/SKILL.md"),
+                    SkillScope::Project,
+                ),
+            ]);
+            manager.add_home_tier_skills(vec![skill(
+                "selected",
+                selected_path.clone(),
+                SkillScope::Home,
+            )]);
+        });
+
+        for (cwd, expected) in [
+            (None, vec!["root", "selected"]),
+            (Some(&workspace), vec!["selected"]),
+            (Some(&nested), vec!["nested", "root", "selected"]),
+        ] {
+            let mut names = handle.read(&app, |manager, ctx| {
+                manager
+                    .get_skills_for_working_directory(cwd, ctx)
+                    .into_iter()
+                    .map(|skill| skill.name)
+                    .collect::<Vec<_>>()
+            });
+            names.sort();
+            assert_eq!(names, expected, "cwd: {cwd:?}");
+        }
+        handle.read(&app, |manager, ctx| {
+            // Unlisted skills stay readable through the full index.
+            assert!(
+                manager
+                    .active_skill_by_reference(&SkillReference::Path(nested_path), ctx)
+                    .is_some()
+            );
+            // Neither the local fallback cwd nor local home-tier skills leak into other origins.
+            for origin in [
+                SkillPathOrigin::Remote {
+                    host_id: HostId::new("remote-host".into()),
+                },
+                SkillPathOrigin::Unavailable,
+            ] {
+                assert!(
+                    manager
+                        .get_skills_for_working_directory_with_origin(None, &origin, ctx)
+                        .is_empty(),
+                    "origin: {origin:?}"
+                );
+            }
+        });
+        handle.update(&mut app, |manager, _| {
+            manager.handle_path_deleted(&selected_path);
+        });
+        handle.read(&app, |manager, ctx| {
+            assert!(manager.skill_by_path(&selected_path).is_none());
+            assert!(
+                manager
+                    .get_skills_for_working_directory(Some(&workspace), ctx)
+                    .is_empty()
+            );
+        });
+    });
+}
+
+/// The same file can be reachable as a project skill and as a home-tier skill; it is listed once
+/// and keeps home scope when the project watcher re-parses it.
+#[test]
+fn get_skills_for_working_directory_lists_a_home_tier_project_skill_once() {
+    App::test((), |mut app| async move {
+        app.add_singleton_model(DirectoryWatcher::new);
+        app.add_singleton_model(AISettings::new_with_defaults);
+        app.add_singleton_model(|_| DetectedRepositories::default());
+        app.add_singleton_model(RepoMetadataModel::new);
+        app.add_singleton_model(HomeDirectoryWatcher::new_for_test);
+        app.add_singleton_model(WarpManagedPathsWatcher::new_for_testing);
+        let handle = app.add_singleton_model(SkillManager::new);
+        let temp = TempDir::new().unwrap();
+        let repo = LocalOrRemotePath::Local(dunce::canonicalize(temp.path()).unwrap());
+        let shared = ParsedSkill {
+            name: "shared".into(),
+            description: "shared".into(),
+            content: "shared".into(),
+            path: repo.join(".agents/skills/shared/SKILL.md"),
+            line_range: None,
+            provider: SkillProvider::Agents,
+            scope: SkillScope::Project,
+        };
+        handle.update(&mut app, |manager, ctx| {
+            manager.handle_skills_added(vec![shared.clone()]);
+            manager.add_home_tier_skills(vec![ParsedSkill {
+                scope: SkillScope::Home,
+                ..shared.clone()
+            }]);
+            manager.handle_skill_watcher_event(
+                SkillWatcherEvent::SkillsAdded {
+                    skills: vec![shared.clone()],
+                },
+                ctx,
+            );
+        });
+
+        let skills = handle.read(&app, |manager, ctx| {
+            manager.get_skills_for_working_directory(Some(&repo), ctx)
+        });
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "shared");
+        assert_eq!(skills[0].scope, SkillScope::Home);
+
+        handle.update(&mut app, |manager, _| {
+            manager.handle_skills_added(vec![shared.clone()]);
+        });
+        handle.read(&app, |manager, _| {
+            assert_eq!(
+                manager.skill_by_path(&shared.path).unwrap().scope,
+                SkillScope::Project
+            );
+        });
+    });
+}
+
+#[test]
 fn remote_home_provider_variants_are_available_for_provider_selection() {
     let host_id = HostId::new("remote-host".to_string());
     let agents_skill = make_remote_home_skill(&host_id, "deploy", "shared content");
@@ -204,8 +414,9 @@ fn remote_home_provider_variants_are_available_for_provider_selection() {
             .unwrap();
 
         assert_eq!(descriptor.provider, SkillProvider::Agents);
-        assert!(handle.read(&app, |manager, _| manager
-            .skill_exists_for_any_provider(&descriptor, &[SkillProvider::Claude])));
+        assert!(handle.read(&app, |manager, _| {
+            manager.skill_exists_for_any_provider(&descriptor, &[SkillProvider::Claude])
+        }));
         assert_eq!(
             handle.read(&app, |manager, _| manager
                 .best_supported_provider(&descriptor, &[SkillProvider::Claude])),
@@ -260,8 +471,9 @@ fn remote_home_provider_variants_are_scoped_to_the_descriptor_host() {
             .find(|skill| skill.name == "deploy")
             .unwrap();
 
-        assert!(!handle.read(&app, |manager, _| manager
-            .skill_exists_for_any_provider(&descriptor, &[SkillProvider::Claude])));
+        assert!(!handle.read(&app, |manager, _| {
+            manager.skill_exists_for_any_provider(&descriptor, &[SkillProvider::Claude])
+        }));
         assert_eq!(
             handle.read(&app, |manager, _| manager
                 .best_supported_provider(&descriptor, &[SkillProvider::Claude])),
@@ -597,12 +809,14 @@ Use {{skill_dir}} and {{settings_schema_path}}.
         LocalOrRemotePath::Local(skill_dir.join("SKILL.md"))
     );
     assert!(skill.content.contains(&skill_dir.display().to_string()));
-    assert!(skill.content.contains(
-        &resources_dir
-            .join("settings_schema.json")
-            .display()
-            .to_string()
-    ));
+    assert!(
+        skill.content.contains(
+            &resources_dir
+                .join("settings_schema.json")
+                .display()
+                .to_string()
+        )
+    );
 }
 
 #[test]
@@ -675,7 +889,7 @@ fn test_build_bundled_skill_context() {
     let skill_dir = resources_dir.join("bundled/skills/test-skill");
     let context = build_bundled_skill_context(resources_dir, &skill_dir);
 
-    assert_eq!(context.len(), 9);
+    assert_eq!(context.len(), 13);
     assert!(context.contains_key("warp_server_url"));
     assert!(context.contains_key("warp_cli_binary_name"));
     assert!(context.contains_key("warpctrl_binary_name"));
@@ -683,6 +897,34 @@ fn test_build_bundled_skill_context() {
     assert!(context.contains_key("warp_url_scheme"));
     assert!(context.contains_key("settings_file_path"));
     assert!(context.contains_key("keybindings_file_path"));
+    assert_eq!(
+        context.get("gui_settings_file_path").unwrap(),
+        &warp_core::paths::gui_config_local_dir()
+            .map(|path| path.join("settings.toml"))
+            .unwrap_or_default()
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        context.get("tui_settings_file_path").unwrap(),
+        &warp_core::paths::tui_config_local_dir()
+            .join("settings.toml")
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        context.get("gui_mcp_config_file_path").unwrap(),
+        &warp_core::paths::gui_mcp_config_file_path()
+            .unwrap_or_default()
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        context.get("tui_mcp_config_file_path").unwrap(),
+        &warp_core::paths::tui_mcp_config_file_path()
+            .display()
+            .to_string()
+    );
     assert_eq!(
         context.get("settings_schema_path").unwrap(),
         &resources_dir
@@ -1066,6 +1308,54 @@ fn feature_gated_bundled_skill_is_listed_only_when_enabled() {
 }
 
 #[test]
+fn tui_only_bundled_skill_is_listed_and_resolved_only_in_tui() {
+    for (execution_mode, expected_active) in
+        [(ExecutionMode::App, false), (ExecutionMode::Tui, true)]
+    {
+        App::test((), |mut app| async move {
+            app.add_singleton_model(|ctx| AppExecutionMode::new(execution_mode, false, ctx));
+            app.add_singleton_model(DirectoryWatcher::new);
+            app.add_singleton_model(AISettings::new_with_defaults);
+            app.add_singleton_model(|_| DetectedRepositories::default());
+            app.add_singleton_model(RepoMetadataModel::new);
+            app.add_singleton_model(HomeDirectoryWatcher::new_for_test);
+            app.add_singleton_model(WarpManagedPathsWatcher::new_for_testing);
+            let handle = app.add_singleton_model(SkillManager::new);
+            let _bundled_skills = FeatureFlag::BundledSkills.override_enabled(true);
+            let reference = SkillReference::BundledSkillId("tui-migrate-setup".to_owned());
+
+            handle.update(&mut app, |manager, _| {
+                manager.add_bundled_skill_for_testing(
+                    "tui-migrate-setup",
+                    bundled_test_skill("tui-migrate-setup", "Migrate GUI setup"),
+                    BundledSkillActivation::TuiOnly,
+                );
+            });
+
+            let listed = handle.read(&app, |manager, ctx| {
+                manager
+                    .get_skills_for_working_directory(None, ctx)
+                    .iter()
+                    .any(|skill| skill.name == "tui-migrate-setup")
+            });
+            let resolved = handle.read(&app, |manager, ctx| {
+                manager.active_skill_by_reference(&reference, ctx).is_some()
+            });
+
+            assert_eq!(listed, expected_active);
+            assert_eq!(resolved, expected_active);
+        });
+    }
+}
+
+#[test]
+fn tui_migration_skill_has_tui_only_activation() {
+    assert!(matches!(
+        activation_for_bundled_skill("tui-migrate-setup", Path::new("/resources")),
+        BundledSkillActivation::TuiOnly
+    ));
+}
+#[test]
 fn warp_control_bundled_skill_activations_track_warp_control_feature() {
     App::test((), |app| async move {
         let settings = app.add_singleton_model(AISettings::new_with_defaults);
@@ -1082,6 +1372,27 @@ fn warp_control_bundled_skill_activations_track_warp_control_feature() {
             assert!(settings.read(&app, |_, ctx| activation.is_enabled(ctx)));
         }
         drop(warp_control_cli_enabled);
+    });
+}
+
+#[test]
+fn factory_mcp_bundled_skill_activation_tracks_factory_mcp_feature() {
+    assert!(matches!(
+        activation_for_bundled_skill("factory-mcp", Path::new("/resources")),
+        BundledSkillActivation::RequiresFeature(FeatureFlag::FactoryMcp)
+    ));
+
+    App::test((), |app| async move {
+        let settings = app.add_singleton_model(AISettings::new_with_defaults);
+        let activation = activation_for_bundled_skill("factory-mcp", Path::new("/resources"));
+
+        let factory_mcp_disabled = FeatureFlag::FactoryMcp.override_enabled(false);
+        assert!(!settings.read(&app, |_, ctx| activation.is_enabled(ctx)));
+        drop(factory_mcp_disabled);
+
+        let factory_mcp_enabled = FeatureFlag::FactoryMcp.override_enabled(true);
+        assert!(settings.read(&app, |_, ctx| activation.is_enabled(ctx)));
+        drop(factory_mcp_enabled);
     });
 }
 
@@ -1107,18 +1418,18 @@ fn warp_control_direct_read_respects_warp_control_feature() {
             );
         });
 
-        assert!(handle.read(&app, |manager, _| manager
-            .skill_by_reference(&reference)
-            .is_some()));
-        assert!(handle.read(&app, |manager, ctx| manager
-            .active_skill_by_reference(&reference, ctx)
-            .is_none()));
+        assert!(handle.read(&app, |manager, _| {
+            manager.skill_by_reference(&reference).is_some()
+        }));
+        assert!(handle.read(&app, |manager, ctx| {
+            manager.active_skill_by_reference(&reference, ctx).is_none()
+        }));
 
         drop(warp_control_cli);
         let warp_control_cli_enabled = FeatureFlag::WarpControlCli.override_enabled(true);
-        assert!(handle.read(&app, |manager, ctx| manager
-            .active_skill_by_reference(&reference, ctx)
-            .is_some()));
+        assert!(handle.read(&app, |manager, ctx| {
+            manager.active_skill_by_reference(&reference, ctx).is_some()
+        }));
         drop(warp_control_cli_enabled);
     });
 }
@@ -1333,11 +1644,13 @@ fn remote_home_skills_are_host_scoped_replaceable_and_path_invokable() {
                 .map(|skill| &skill.reference),
             Some(&first_reference)
         );
-        assert!(handle
-            .read(&app, |manager, ctx| manager
-                .get_skills_for_working_directory(None, ctx))
-            .iter()
-            .all(|skill| skill.name != "deploy"));
+        assert!(
+            handle
+                .read(&app, |manager, ctx| manager
+                    .get_skills_for_working_directory(None, ctx))
+                .iter()
+                .all(|skill| skill.name != "deploy")
+        );
 
         handle.update(&mut app, |manager, _| {
             manager.set_remote_home_skills(
@@ -1346,24 +1659,28 @@ fn remote_home_skills_are_host_scoped_replaceable_and_path_invokable() {
                 Vec::new(),
             );
         });
-        assert!(handle.read(&app, |manager, ctx| manager
-            .active_skill_by_reference_with_origin(
-                &first_reference,
-                &SkillPathOrigin::Remote {
-                    host_id: first_host.clone(),
-                },
-                ctx,
-            )
-            .is_err()));
-        assert!(handle.read(&app, |manager, ctx| manager
-            .active_skill_by_reference_with_origin(
-                &second_reference,
-                &SkillPathOrigin::Remote {
-                    host_id: second_host.clone(),
-                },
-                ctx,
-            )
-            .is_ok()));
+        assert!(handle.read(&app, |manager, ctx| {
+            manager
+                .active_skill_by_reference_with_origin(
+                    &first_reference,
+                    &SkillPathOrigin::Remote {
+                        host_id: first_host.clone(),
+                    },
+                    ctx,
+                )
+                .is_err()
+        }));
+        assert!(handle.read(&app, |manager, ctx| {
+            manager
+                .active_skill_by_reference_with_origin(
+                    &second_reference,
+                    &SkillPathOrigin::Remote {
+                        host_id: second_host.clone(),
+                    },
+                    ctx,
+                )
+                .is_ok()
+        }));
         assert_eq!(
             handle.read(&app, |manager, _| manager.skill_paths_by_name("deploy")),
             vec![second_skill_path]
@@ -1410,6 +1727,7 @@ fn removing_remote_home_skills_preserves_project_skills_below_home() {
         });
     });
 }
+
 // ============================================================================
 // Tests for best_supported_provider
 // ============================================================================

@@ -1,5 +1,6 @@
-use super::{surface_unavailable_reason, SurfaceDestination};
-use crate::features::FeatureFlag;
+use warp_features::FeatureFlag;
+
+use super::{SurfaceDestination, surface_unavailable_reason};
 
 #[test]
 fn agent_management_surface_reports_feature_flag_unavailable() {

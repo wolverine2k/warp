@@ -7,12 +7,15 @@ pub mod catalog;
 pub mod geap_credentials;
 pub mod grok_subscription;
 pub mod llm_id;
+pub mod llm_provider;
 pub mod local_provider;
 
 pub use llm_id::LLMId;
+pub use llm_provider::LLMProvider;
 pub mod diff_validation;
 pub mod document;
 pub mod gfm_table;
+pub mod hooks;
 pub mod index;
 pub mod paths;
 pub mod project_context;

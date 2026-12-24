@@ -1,6 +1,6 @@
 use ai::local_provider::{llm_id, AgentProviderApiType, AgentProviderSecrets};
 use settings::Setting;
-use warp_core::features::FeatureFlag;
+use warp_features::FeatureFlag;
 use warpui::{App, SingletonEntity};
 
 use super::{is_local_provider_llm_id, snapshot_for_request};

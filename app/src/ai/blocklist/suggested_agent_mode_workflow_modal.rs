@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::default::Default;
 use std::sync::Arc;
 
+use cloud_objects::ids::SyncId;
 use pathfinder_geometry::vector::vec2f;
 use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
     ChildAnchor, Empty, OffsetPositioning, PositionedElementAnchor, PositionedElementOffsetBounds,
 };
@@ -16,15 +18,13 @@ use warpui::{
     AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle,
 };
 
+use crate::TelemetryEvent;
 use crate::ai::agent::SuggestedAgentModeWorkflow;
 use crate::modal::{Modal, ModalEvent};
 use crate::pane_group::PaneEvent;
-use crate::server::ids::SyncId;
-use crate::ui_components::blended_colors;
 use crate::workflows::workflow_view::{WorkflowView, WorkflowViewEvent};
 use crate::workflows::{WorkflowSelectionSource, WorkflowSource, WorkflowType};
 use crate::workspaces::user_workspaces::UserWorkspaces;
-use crate::TelemetryEvent;
 
 const SUGGESTED_PROMPT_MODAL_HEADER: &str = "Prompt";
 
@@ -109,7 +109,7 @@ impl SuggestedAgentModeWorkflowModal {
         });
 
         let appearance = Appearance::as_ref(ctx);
-        let background = blended_colors::neutral_2(appearance.theme());
+        let background = internal_colors::neutral_2(appearance.theme());
 
         let modal = ctx.add_typed_action_view(|ctx| {
             let mut modal = Modal::new(
@@ -181,16 +181,15 @@ impl SuggestedAgentModeWorkflowModal {
             WorkflowViewEvent::CreatedWorkflow(created_workflow_id) => {
                 if let Some(SuggestedAgentModeWorkflowAndId { sync_id, workflow }) =
                     &self.workflow_and_id
+                    && sync_id == created_workflow_id
                 {
-                    if sync_id == created_workflow_id {
-                        ctx.emit(SuggestedAgentModeWorkflowModalEvent::WorkflowCreated);
-                        send_telemetry_from_ctx!(
-                            TelemetryEvent::AISuggestedAgentModeWorkflowAdded {
-                                logging_id: workflow.logging_id.clone(),
-                            },
-                            ctx
-                        );
-                    }
+                    ctx.emit(SuggestedAgentModeWorkflowModalEvent::WorkflowCreated);
+                    send_telemetry_from_ctx!(
+                        TelemetryEvent::AISuggestedAgentModeWorkflowAdded {
+                            logging_id: workflow.logging_id.clone(),
+                        },
+                        ctx
+                    );
                 }
                 self.close(ctx);
             }

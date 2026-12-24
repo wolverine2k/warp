@@ -1,22 +1,25 @@
 #[macro_use]
 pub mod macros;
 pub mod manager;
+mod persistence;
+pub mod registration;
 pub mod schema;
 
 // Re-export commonly used types and traits
 use std::fmt::Debug;
 use std::ops::Deref;
+use std::sync::OnceLock;
 
 // Re-export crates used by macro expansions in downstream crates.
 #[doc(hidden)]
 pub use inventory as _inventory;
 pub use macros::SettingSection;
 pub use manager::SettingsManager;
+use persistence::StorageLocation;
 #[doc(hidden)]
 pub use schemars as _schemars;
 #[doc(hidden)]
 pub use settings_value as _settings_value;
-pub use settings_value::SettingsValue;
 // Re-export warpui_core for use by macros.
 pub use warpui_core;
 
@@ -61,7 +64,8 @@ pub const fn toml_path_hierarchy(path: &str) -> Option<&str> {
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use warp_features::FeatureFlag;
+use settings_value::SettingsValue;
+use warp_errors::report_error;
 use warpui_core::{AppContext, Entity, ModelContext};
 use warpui_extras::secure_storage::{self, AppContextExt as _};
 use warpui_extras::user_preferences::UserPreferences;
@@ -172,6 +176,91 @@ pub enum RespectUserSyncSetting {
 
     /// Sync regardless of the user's setting
     No,
+}
+
+/// The surface the settings system is running in. Set once at startup by the
+/// start-app logic (see [`set_settings_mode`]) and consulted by the settings
+/// infrastructure to vary behavior per surface (cloud sync, native-store
+/// migration, and which config directory the settings file lives in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsMode {
+    /// The full desktop GUI application.
+    Gui,
+    /// The headless terminal-UI front-end (the `warp_tui` crate).
+    Tui,
+}
+
+impl SettingsMode {
+    /// Whether settings for this mode are synced to the cloud (Warp Drive). The
+    /// GUI syncs; the TUI keeps its config local so the two surfaces never
+    /// clobber shared cloud state.
+    pub fn should_sync_to_cloud(self) -> bool {
+        match self {
+            SettingsMode::Gui => true,
+            SettingsMode::Tui => false,
+        }
+    }
+
+    /// Whether this surface performs the one-time native-store → TOML settings
+    /// migration. Only the GUI has legacy native-store settings to migrate;
+    /// other surfaces (e.g. the TUI) start fresh and must never migrate or touch
+    /// the shared migration-complete marker.
+    pub fn should_migrate_native_settings(self) -> bool {
+        match self {
+            SettingsMode::Gui => true,
+            SettingsMode::Tui => false,
+        }
+    }
+}
+
+/// Process-wide settings mode, established once at startup.
+static SETTINGS_MODE: OnceLock<SettingsMode> = OnceLock::new();
+
+/// Sets the process-wide [`SettingsMode`]. Called once by the start-app logic
+/// before settings are initialized; later calls are ignored.
+pub fn set_settings_mode(mode: SettingsMode) {
+    if SETTINGS_MODE.set(mode).is_err() {
+        debug_assert_eq!(
+            settings_mode(),
+            mode,
+            "settings mode was already set to a different value"
+        );
+    }
+}
+
+/// Returns the process-wide [`SettingsMode`], falling back to
+/// [`SettingsMode::Gui`] when it has not been explicitly set (e.g. in unit
+/// tests that don't run start-app). Production processes always set the mode
+/// via [`set_settings_mode`] during startup.
+pub fn settings_mode() -> SettingsMode {
+    SETTINGS_MODE.get().copied().unwrap_or(SettingsMode::Gui)
+}
+
+/// The set of surfaces a setting applies to.
+///
+/// Declared per-setting via the required `surface:` attribute in
+/// `define_settings_group!` and used — like `feature_flag` — at schema /
+/// default-file generation time to decide which settings belong in a given
+/// surface's file. Combine surfaces with [`SettingSurfaces::ALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingSurfaces(u8);
+
+impl SettingSurfaces {
+    /// The desktop GUI application only.
+    pub const GUI: Self = Self(1 << 0);
+    /// The headless terminal-UI front-end (the `warp_tui` crate) only.
+    pub const TUI: Self = Self(1 << 1);
+    /// Every surface (currently GUI and TUI).
+    pub const ALL: Self = Self(Self::GUI.0 | Self::TUI.0);
+
+    /// Whether the given runtime [`SettingsMode`] is included in this set.
+    pub fn includes(self, mode: SettingsMode) -> bool {
+        let bit = match mode {
+            SettingsMode::Gui => Self::GUI.0,
+            SettingsMode::Tui => Self::TUI.0,
+        };
+        self.0 & bit != 0
+    }
 }
 
 impl SupportedPlatforms {
@@ -380,17 +469,7 @@ pub trait Setting {
     /// Private settings use the platform-native store; public settings use
     /// the main preferences backend (which may be the TOML settings file).
     fn preferences_for_setting(ctx: &AppContext) -> &dyn UserPreferences {
-        use warpui_core::SingletonEntity;
-
-        if Self::is_private() {
-            <PrivatePreferences as SingletonEntity>::as_ref(ctx).deref()
-        } else if FeatureFlag::SettingsFile.is_enabled() {
-            <PublicPreferences as SingletonEntity>::as_ref(ctx).as_preferences()
-        } else {
-            // When the settings file is disabled, fall back to the private
-            // backend so both paths share a single instance.
-            <PrivatePreferences as SingletonEntity>::as_ref(ctx).deref()
-        }
+        persistence::preferences_for(Self::is_private(), ctx)
     }
 
     /// Constructs a new instance of the setting, populating its initial value
@@ -409,65 +488,7 @@ pub trait Setting {
     /// Reads the setting's value from the provided preferences, returning None
     /// if the value is not set or could not be parsed successfully.
     fn read_from_preferences(preferences: &dyn UserPreferences) -> Option<Self::Value> {
-        let key = if preferences.is_settings_file() {
-            Self::toml_key()
-        } else {
-            Self::storage_key()
-        };
-        let value = preferences
-            .read_value_with_hierarchy(key, Self::hierarchy())
-            .unwrap_or_default()?;
-
-        // For the settings file, use the SettingsValue trait.
-        if preferences.is_settings_file() {
-            let json_value = match serde_json::from_str::<serde_json::Value>(&value) {
-                Ok(v) => v,
-                Err(err) => {
-                    log::error!(
-                        "Failed to parse JSON for setting {}: {err:?}",
-                        Self::storage_key()
-                    );
-                    preferences.inhibit_writes_for_key(Self::toml_key(), Self::hierarchy());
-                    return None;
-                }
-            };
-            match <Self::Value as SettingsValue>::from_file_value(&json_value) {
-                Some(val) => {
-                    log::debug!(
-                        "Loaded {} from settings file; value: {:?}",
-                        Self::setting_name(),
-                        val
-                    );
-                    return Some(val);
-                }
-                None => {
-                    log::error!(
-                        "Failed to parse file value for setting {}",
-                        Self::storage_key()
-                    );
-                    preferences.inhibit_writes_for_key(Self::toml_key(), Self::hierarchy());
-                    return None;
-                }
-            }
-        }
-
-        match serde_json::from_str(&value) {
-            Ok(val) => {
-                log::debug!(
-                    "Loaded {} from user defaults; value: {:?}",
-                    Self::setting_name(),
-                    val
-                );
-                Some(val)
-            }
-            Err(err) => {
-                log::error!(
-                    "Failed to parse stored value for setting {}: {err:?}",
-                    Self::storage_key()
-                );
-                None
-            }
-        }
+        persistence::read_stored_value(preferences, &StorageLocation::of::<Self>())
     }
 
     /// Persists the current value of the setting in some form of durable
@@ -477,76 +498,12 @@ pub trait Setting {
         new_value: &Self::Value,
         preferences: &dyn UserPreferences,
     ) -> Result<bool> {
-        let key = if preferences.is_settings_file() {
-            Self::toml_key()
-        } else {
-            Self::storage_key()
-        };
-
-        // For the settings file, use the SettingsValue trait.
-        let value = if preferences.is_settings_file() {
-            let file_value = <Self::Value as SettingsValue>::to_file_value(new_value);
-            serde_json::to_string(&file_value).context(format!(
-                "Failed to write {} to storage",
-                Self::storage_key()
-            ))?
-        } else {
-            serde_json::to_string(new_value).context(format!(
-                "Failed to write {} to storage",
-                Self::storage_key()
-            ))?
-        };
-
-        // Compare semantically by deserializing the stored value back into
-        // the typed value rather than comparing JSON strings. This avoids
-        // spurious writes caused by serialization differences (key ordering,
-        // null-vs-missing fields, formatting) that don't represent actual
-        // value changes.
-        let stored_value_matches = preferences
-            .read_value_with_hierarchy(key, Self::hierarchy())?
-            .as_deref()
-            .and_then(|stored| {
-                if preferences.is_settings_file() {
-                    let json_value = serde_json::from_str::<serde_json::Value>(stored).ok()?;
-                    return <Self::Value as SettingsValue>::from_file_value(&json_value);
-                }
-                serde_json::from_str::<Self::Value>(stored).ok()
-            })
-            .is_some_and(|stored_val| &stored_val == new_value);
-
-        if !stored_value_matches {
-            log::debug!(
-                "Writing new value of {} to storage; key: {}; value: {:?}",
-                Self::setting_name(),
-                key,
-                value
-            );
-            let _ = preferences.write_value_with_hierarchy(
-                key,
-                value,
-                Self::hierarchy(),
-                Self::max_table_depth(),
-            );
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        persistence::write_stored_value(new_value, preferences, &StorageLocation::of::<Self>())
     }
 
     /// Clears the setting from the given durable storage and returns whether the setting was cleared.
     fn clear_from_preferences(preferences: &dyn UserPreferences) -> Result<()> {
-        let key = if preferences.is_settings_file() {
-            Self::toml_key()
-        } else {
-            Self::storage_key()
-        };
-        log::debug!(
-            "Clearing setting {} with key {} from preferences",
-            Self::setting_name(),
-            key,
-        );
-        preferences.remove_value_with_hierarchy(key, Self::hierarchy())?;
-        Ok(())
+        persistence::clear_stored_value(preferences, &StorageLocation::of::<Self>())
     }
 
     /// Returns true if this setting is supported on the current platform (e.g., Web, Linux, Mac). For example,
@@ -555,6 +512,17 @@ pub trait Setting {
 
     /// Returns true if this setting was explicitly set by the user (i.e., not using the default value).
     fn is_value_explicitly_set(&self) -> bool;
+}
+
+/// A trait that maps a setting to the change event of its settings group.
+///
+/// The setting macros implement this trait for each setting they define. This
+/// lets the shared `Setting` implementations construct the correct group event
+/// variant without expanding per-setting event code at each emit site.
+pub trait SettingChangeEvent: Setting {
+    /// Returns the group event that reports a change to this setting for the
+    /// given reason.
+    fn change_event(reason: ChangeEventReason) -> <Self::Group as Entity>::Event;
 }
 
 /// Shared persistence operations for typed settings backed by secure storage.
@@ -581,20 +549,17 @@ pub trait SecureSetting: Setting {
             Ok(value) => value,
             Err(secure_storage::Error::NotFound) => return None,
             Err(err) => {
-                log::error!(
-                    "Failed to read {} from secure storage: {err:#}",
-                    Self::setting_name()
+                report_error!(
+                    anyhow::Error::new(err).context("Failed to read from secure storage"),
+                    extra: { "setting" => Self::setting_name() }
                 );
                 return None;
             }
         };
-        match serde_json::from_str(&value) {
+        match serde_json::from_str(&value).context("Failed to deserialize from secure storage") {
             Ok(value) => Some(value),
             Err(err) => {
-                log::error!(
-                    "Failed to deserialize {} from secure storage: {err:#}",
-                    Self::setting_name()
-                );
+                report_error!(err, extra: { "setting" => Self::setting_name() });
                 None
             }
         }

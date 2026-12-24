@@ -509,6 +509,9 @@ fn render_run_shell(r: &api::RunShellCommandResult) -> String {
         Some(R::PermissionDenied(_)) => {
             format!("$ {}\n<permission denied>", r.command)
         }
+        Some(R::TerminalBusy(_)) => {
+            format!("$ {}\n<terminal busy>", r.command)
+        }
         None => "<empty shell result>".to_string(),
     }
 }

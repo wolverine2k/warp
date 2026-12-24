@@ -310,6 +310,7 @@ fn read_files_text_success_renders_each_file() {
                             ..Default::default()
                         },
                     ],
+                    failed_reads: vec![],
                 },
             )),
         },

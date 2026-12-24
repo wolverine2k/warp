@@ -1,20 +1,23 @@
 use std::path::{Path, PathBuf};
 
-use futures::future::BoxFuture;
+use ai::agent::action::{AIAgentActionType, ReadFilesRequest};
+use ai::agent::action_result::{
+    AIAgentActionResultType, AnyFileContent, FileContext, ReadFilesFailedFile, ReadFilesResult,
+};
+use ai::paths::host_native_absolute_path;
 use futures::FutureExt;
+use futures::future::BoxFuture;
 use warpui::{Entity, EntityId, ModelContext, ModelHandle, SingletonEntity};
 
 use super::{
-    read_local_file_context, ActionExecution, AnyActionExecution, ExecuteActionInput,
-    PreprocessActionInput,
+    ActionExecution, AnyActionExecution, ExecuteActionInput, PreprocessActionInput,
+    describe_failed_files, read_local_file_context,
 };
-use crate::ai::agent::{
-    AIAgentAction, AIAgentActionResultType, AIAgentActionType, ReadFilesRequest, ReadFilesResult,
-};
+use crate::ai::agent::AIAgentAction;
 use crate::ai::blocklist::BlocklistAIPermissions;
-use crate::ai::paths::host_native_absolute_path;
-use crate::terminal::model::session::active_session::ActiveSession;
 use crate::terminal::model::session::SessionType;
+use crate::terminal::model::session::active_session::ActiveSession;
+use crate::workspaces::user_workspaces::TeamContext;
 
 pub struct ReadFilesExecutor {
     active_session: ModelHandle<ActiveSession>,
@@ -32,7 +35,8 @@ impl ReadFilesExecutor {
     pub(super) fn should_autoexecute(
         &self,
         input: ExecuteActionInput,
-        ctx: &mut ModelContext<Self>,
+        scope: &TeamContext<'_>,
+        ctx: &ModelContext<Self>,
     ) -> bool {
         let ExecuteActionInput {
             action:
@@ -69,6 +73,7 @@ impl ReadFilesExecutor {
                     })
                     .collect(),
                 Some(self.terminal_view_id),
+                scope,
                 ctx,
             )
             .is_allowed()
@@ -78,7 +83,7 @@ impl ReadFilesExecutor {
         &mut self,
         input: ExecuteActionInput,
         ctx: &mut ModelContext<Self>,
-    ) -> impl Into<AnyActionExecution> {
+    ) -> impl Into<AnyActionExecution> + use<> {
         let ExecuteActionInput {
             action,
             conversation_id,
@@ -114,7 +119,7 @@ impl ReadFilesExecutor {
             Some(SessionType::WarpifiedRemote {
                 host_id: Some(host_id),
             }) => Some(
-                remote_server::manager::RemoteServerManager::as_ref(ctx)
+                ::remote_server::manager::RemoteServerManager::as_ref(ctx)
                     .host_request_handle(host_id),
             ),
             _ => None,
@@ -138,7 +143,7 @@ impl ReadFilesExecutor {
         if let Some(handle) = host_request_handle {
             return ActionExecution::Async {
                 execute_future: Box::pin(async move {
-                    let request = remote_server::proto::ReadFileContextRequest {
+                    let request = ::remote_server::proto::ReadFileContextRequest {
                         files: locations
                             .iter()
                             .map(|loc| {
@@ -147,12 +152,12 @@ impl ReadFilesExecutor {
                                     &shell,
                                     &current_working_directory,
                                 );
-                                remote_server::proto::ReadFileContextFile {
+                                ::remote_server::proto::ReadFileContextFile {
                                     path: absolute_path,
                                     line_ranges: loc
                                         .lines
                                         .iter()
-                                        .map(|r| remote_server::proto::LineRange {
+                                        .map(|r| ::remote_server::proto::LineRange {
                                             start: r.start as u32,
                                             end: r.end as u32,
                                         })
@@ -169,20 +174,19 @@ impl ReadFilesExecutor {
                         .await
                         .map_err(|e| anyhow::anyhow!("Remote read failed: {e}"))?;
 
-                    if !response.failed_files.is_empty() && response.file_contexts.is_empty() {
-                        let failed = response
-                            .failed_files
-                            .iter()
-                            .map(|f| {
-                                let reason = f
-                                    .error
-                                    .as_ref()
-                                    .map(|e| e.message.as_str())
-                                    .unwrap_or("unknown error");
-                                format!("{}: {reason}", f.path)
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                    let failed_files = response
+                        .failed_files
+                        .into_iter()
+                        .map(|f| ReadFilesFailedFile {
+                            path: f.path,
+                            message: f.error.map(|e| e.message).unwrap_or_else(|| {
+                                "File not found or could not be read".to_string()
+                            }),
+                        })
+                        .collect::<Vec<_>>();
+
+                    if !failed_files.is_empty() && response.file_contexts.is_empty() {
+                        let failed = describe_failed_files(&failed_files);
                         return Ok(ReadFilesResult::Error(format!(
                             "Failed to read files: {failed}"
                         )));
@@ -193,12 +197,12 @@ impl ReadFilesExecutor {
                         .into_iter()
                         .filter_map(|fc| {
                             let content = match fc.content? {
-                                remote_server::proto::file_context_proto::Content::TextContent(
+                                ::remote_server::proto::file_context_proto::Content::TextContent(
                                     text,
-                                ) => crate::ai::agent::AnyFileContent::StringContent(text),
-                                remote_server::proto::file_context_proto::Content::BinaryContent(
+                                ) => AnyFileContent::StringContent(text),
+                                ::remote_server::proto::file_context_proto::Content::BinaryContent(
                                     bytes,
-                                ) => crate::ai::agent::AnyFileContent::BinaryContent(bytes),
+                                ) => AnyFileContent::BinaryContent(bytes),
                             };
                             let line_range = match (fc.line_range_start, fc.line_range_end) {
                                 (Some(start), Some(end)) => Some(start as usize..end as usize),
@@ -207,7 +211,7 @@ impl ReadFilesExecutor {
                             let last_modified = fc.last_modified_epoch_millis.map(|ms| {
                                 std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms)
                             });
-                            Some(crate::ai::agent::FileContext {
+                            Some(FileContext {
                                 file_name: fc.file_name,
                                 content,
                                 line_range,
@@ -219,6 +223,7 @@ impl ReadFilesExecutor {
 
                     Ok(ReadFilesResult::Success {
                         files: file_contexts,
+                        failed_files,
                     })
                 }),
                 on_complete: Box::new(|res: Result<ReadFilesResult, anyhow::Error>, _ctx| {
@@ -240,15 +245,21 @@ impl ReadFilesExecutor {
                     None,
                 )
                 .await?;
-                if result.missing_files.is_empty() {
+                if result.failed_files.is_empty() {
                     Ok(ReadFilesResult::Success {
                         files: result.file_contexts,
+                        failed_files: Vec::new(),
                     })
-                } else {
-                    let missing_files = result.missing_files.join(", ");
+                } else if result.file_contexts.is_empty() {
+                    let failed_files = describe_failed_files(&result.failed_files);
                     Ok(ReadFilesResult::Error(format!(
-                        "These files do not exist: {missing_files}"
+                        "Failed to read files: {failed_files}"
                     )))
+                } else {
+                    Ok(ReadFilesResult::Success {
+                        files: result.file_contexts,
+                        failed_files: result.failed_files,
+                    })
                 }
             }),
             on_complete: Box::new(|res: Result<ReadFilesResult, anyhow::Error>, _ctx| {

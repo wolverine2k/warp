@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use ai::skills::SkillPathOrigin;
+use ai::skills::{SkillDescriptor, SkillPathOrigin, SkillReference};
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 
 mod telemetry;
@@ -13,6 +13,10 @@ pub(crate) use remote::bundled_skill_snapshot_protos;
 mod bundled;
 #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
 pub(crate) use bundled::{BundledSkill, BundledSkillActivation};
+#[cfg(feature = "local_fs")]
+pub(crate) use bundled::{
+    FACTORY_DEFERRED_REPOSITORIES_SKILL, factory_deferred_repositories_skill_path,
+};
 
 cfg_if::cfg_if! {
     if #[cfg(not(feature = "local_fs"))] {
@@ -21,11 +25,10 @@ cfg_if::cfg_if! {
     }
 }
 
-pub use ai::skills::SkillReference;
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub enum SkillManagerEvent {
-    HomeSkillsChanged,
+    SkillsChanged { home_skills_changed: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -54,9 +57,6 @@ impl ActiveSkillLookupError {
 mod global_skills;
 #[cfg(not(target_family = "wasm"))]
 pub use global_skills::{filter_skills_by_spec, resolve_skill_repos};
-
-mod listed_skill;
-pub use listed_skill::SkillDescriptor;
 
 mod skill_utils;
 pub use skill_utils::{
@@ -89,7 +89,7 @@ impl SkillPathQuery for PathBuf {
 mod resolve_skill_spec;
 #[cfg(not(target_family = "wasm"))]
 pub use resolve_skill_spec::{
-    clone_repo_for_skill, resolve_skill_spec, ResolveSkillError, ResolvedSkill,
+    ResolveSkillError, ResolvedSkill, clone_repo_for_skill, resolve_skill_spec,
 };
 
 cfg_if::cfg_if! {

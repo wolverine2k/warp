@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use warpui_core::r#async::executor::Background;
 
 use super::LogManager;
-use crate::{path_with_suffix, RotationConfig};
+use crate::{RotationConfig, path_with_suffix};
 
 fn temp_path(name: &str) -> PathBuf {
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
@@ -138,22 +138,17 @@ fn simple_logger_with_rotation_rolls_active_file_over_when_threshold_exceeded() 
             "log line {i} padded out so each entry is comfortably over fifty bytes"
         ));
     }
-    // Closing the channel without dropping the Arc lets the background task
-    // finish flushing pending writes deterministically.
+    // Closing the channel still leaves queued writes and rotations running; wait for the writer
+    // before reading rotated paths or removing files that it may still be using.
     logger.close();
-    drop(logger);
+    let writer = Arc::try_unwrap(logger.writer)
+        .unwrap_or_else(|_| panic!("logger should have no other owners"));
+    futures::executor::block_on(writer._logging_task).expect("logging task should finish");
 
     // After draining, the active file should be reopened-truncated (or
     // contain just the tail end of writes), and at least one `.1` rotation
     // should exist with the rolled-over contents.
     let rotated = path_with_suffix(&log_path, 1);
-    wait_for(2000, "rotated `.1` to appear", || {
-        if rotated.exists() {
-            Some(())
-        } else {
-            None
-        }
-    });
 
     assert!(
         rotated.exists(),

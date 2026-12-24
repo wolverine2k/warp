@@ -9,7 +9,7 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use warp_core::channel::ChannelState;
-use warp_core::features::FeatureFlag;
+use warp_features::FeatureFlag;
 
 use crate::{JsonModel, JsonSerializer};
 
@@ -301,7 +301,7 @@ lazy_static! {
 }
 
 cfg_if::cfg_if! {
-    if #[cfg(test)] {
+    if #[cfg(any(test, feature = "test-util"))] {
         lazy_static! {
             // Compiling the regexes for the default command execution allowlist/denylist can be slow
             // in an unoptimized build, so we use empty lists in unit tests.
@@ -421,6 +421,15 @@ impl Default for AIExecutionProfile {
 }
 
 impl AIExecutionProfile {
+    /// Creates the TUI default while retaining every shared profile default
+    /// except command execution approval.
+    pub fn default_profile_for_tui() -> Self {
+        Self {
+            execute_commands: ActionPermission::AgentDecides,
+            ..Default::default()
+        }
+    }
+
     #[cfg(feature = "agent_mode_evals")]
     pub fn create_agent_mode_eval_profile() -> Self {
         Self {

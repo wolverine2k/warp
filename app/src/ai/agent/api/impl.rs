@@ -1,15 +1,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ai::agent::convert::ConvertToAPITypeError;
 use ai::local_provider;
 use futures_util::StreamExt;
-use warp_core::features::FeatureFlag;
+use warp_features::FeatureFlag;
 use warp_multi_agent_api as api;
 
 use super::convert_to::convert_input;
-use super::{ConvertToAPITypeError, RequestParams, ResponseStream};
+use super::{RequestParams, ResponseStream};
 use crate::ai::agent::redaction;
+use crate::ai::blocklist::video_recording_enabled;
 use crate::server::server_api::{AIApiError, ServerApi};
+use crate::server::team_scope::RequestTeamScope;
 use crate::terminal::model::session::SessionType;
 
 async fn convert_multi_agent_client_error(
@@ -26,6 +29,7 @@ async fn convert_multi_agent_client_error(
 pub async fn generate_multi_agent_output(
     server_api: Arc<ServerApi>,
     mut params: RequestParams,
+    team_scope: RequestTeamScope,
     cancellation_rx: futures::channel::oneshot::Receiver<()>,
 ) -> Result<ResponseStream, ConvertToAPITypeError> {
     // ---- Custom Local LLM Provider fork (specs/GH9303/) ----
@@ -102,6 +106,7 @@ pub async fn generate_multi_agent_output(
     let api_keys = api_keys_with_warp_credit_fallback_setting(
         params.api_keys,
         params.allow_use_of_warp_credits,
+        params.skip_chatgpt_subscription,
     );
 
     let request = api::Request {
@@ -124,6 +129,7 @@ pub async fn generate_multi_agent_output(
             use_anthropic_text_editor_tools: false,
             planning_enabled: params.planning_enabled,
             supports_create_files: true,
+            supports_create_file_overwrite: true,
             supported_tools: supported_tools.into_iter().map(Into::into).collect(),
             supports_long_running_commands: true,
             should_preserve_file_content_in_history: true,
@@ -147,10 +153,18 @@ pub async fn generate_multi_agent_output(
             supports_bundled_skills: FeatureFlag::BundledSkills.is_enabled(),
             supports_research_agent: params.research_agent_enabled,
             supports_orchestration_v2: supports_orchestration_v2(params.orchestration_enabled),
+            supports_orchestration_runners: params.orchestration_enabled
+                && FeatureFlag::CloudAgentRunners.is_enabled(),
+            supports_background_computer_use: FeatureFlag::BackgroundComputerUse.is_enabled()
+                && computer_use::background_supported(),
+            supports_stored_screenshots: FeatureFlag::StoredScreenshots.is_enabled(),
+            // Unconditional: echoed agent messages are always confirmed delivered, so injection
+            // cannot produce a duplicate turn.
+            supports_server_side_agent_message_injection: true,
+            supports_chatgpt_subscription_error: true,
+            supports_chatgpt_subscription_copy_text: !cfg!(feature = "tui"),
             custom_model_providers: params.custom_model_providers,
             custom_model_routers: params.custom_model_routers,
-            // Background computer use is not supported by the local client yet.
-            supports_background_computer_use: false,
         }),
         metadata: Some(api::request::Metadata {
             logging: logging_metadata,
@@ -182,8 +196,21 @@ pub async fn generate_multi_agent_output(
         mcp_context: params.mcp_context.map(Into::into),
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    let on_dispatch = params
+        .native_first_turn_send
+        .map(|observer| move || observer.record());
+    #[cfg(target_family = "wasm")]
+    let on_dispatch = None::<fn()>;
+
     let response_stream =
-        warp_multi_agent_client::generate_multi_agent_output(server_api.as_ref(), &request).await;
+        warp_multi_agent_client::generate_multi_agent_output_with_dispatch_observer(
+            server_api.as_ref(),
+            &request,
+            team_scope.team_uid().map(|uid| uid.uid()),
+            on_dispatch,
+        )
+        .await;
     match response_stream {
         Ok(stream) => {
             let output_stream = stream
@@ -360,16 +387,21 @@ fn collect_action_results(
 fn api_keys_with_warp_credit_fallback_setting(
     api_keys: Option<api::request::settings::ApiKeys>,
     allow_use_of_warp_credits: bool,
+    skip_chatgpt_subscription: bool,
 ) -> Option<api::request::settings::ApiKeys> {
     match api_keys {
         Some(mut api_keys) => {
             api_keys.allow_use_of_warp_credits = allow_use_of_warp_credits;
+            api_keys.skip_chatgpt_subscription = skip_chatgpt_subscription;
             Some(api_keys)
         }
-        None if allow_use_of_warp_credits => Some(api::request::settings::ApiKeys {
-            allow_use_of_warp_credits: true,
-            ..Default::default()
-        }),
+        None if allow_use_of_warp_credits || skip_chatgpt_subscription => {
+            Some(api::request::settings::ApiKeys {
+                allow_use_of_warp_credits,
+                skip_chatgpt_subscription,
+                ..Default::default()
+            })
+        }
         None => None,
     }
 }
@@ -431,12 +463,19 @@ fn get_supported_tools(params: &RequestParams) -> Vec<api::ToolType> {
 
     if FeatureFlag::AgentModeComputerUse.is_enabled() && params.computer_use_enabled {
         supported_tools.extend(&[api::ToolType::UseComputer]);
-        supported_tools.extend(&[api::ToolType::RequestComputerUse])
+        supported_tools.extend(&[api::ToolType::RequestComputerUse]);
+
+        if video_recording_enabled() {
+            if params.ambient_agent_task_id.is_some()
+                && FeatureFlag::ComputerUseNarration.is_enabled()
+            {
+                supported_tools.push(api::ToolType::Narrate);
+            }
+            supported_tools.extend(&[api::ToolType::StartRecording, api::ToolType::StopRecording]);
+        }
     }
 
-    if FeatureFlag::PRCommentsSlashCommand.is_enabled() {
-        supported_tools.push(api::ToolType::InsertReviewComments);
-    }
+    supported_tools.push(api::ToolType::InsertReviewComments);
 
     if FeatureFlag::ListSkills.is_enabled() {
         supported_tools.push(api::ToolType::ReadSkill);

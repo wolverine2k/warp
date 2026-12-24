@@ -1,14 +1,20 @@
 use std::borrow::Cow;
 
+use cloud_objects::cloud_object::{Owner, ServerGuestSubject};
+use cloud_objects::ids::ServerId;
 use email_address::EmailAddress;
 use inheritance::{InheritanceDetails, InheritanceState};
 use itertools::Itertools;
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
 use session_sharing_protocol::common::{Guest, PendingGuest, SessionId, TeamAclData};
+use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::Fill as ThemeFill;
 use warp_editor::editor::NavigationKey;
+use warp_errors::report_error;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warpui::clipboard::ClipboardContent;
 use warpui::elements::{
     Align, Border, ChildAnchor, ChildView, ConstrainedBox, Container, CornerRadius,
@@ -27,40 +33,37 @@ use warpui::{
     ViewHandle, WeakViewHandle,
 };
 
-use super::qr_code::{qr_matrix_for_url, qr_png_for_url, QrMatrix, QUIET_ZONE_MODULES};
+use super::qr_code::{QUIET_ZONE_MODULES, QrMatrix, qr_matrix_for_url, qr_png_for_url};
 use super::{
-    style, ContentEditability, LinkSharingSubjectType, ShareableObject, SharingAccessLevel,
-    Subject, SubjectExt, TeamKind, UserKind,
+    ContentEditability, LinkSharingSubjectType, ShareableObject, SharingAccessLevel, Subject,
+    SubjectExt, TeamKind, UserKind, style,
 };
+use crate::TelemetryEvent;
 use crate::ai::blocklist::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
-use crate::auth::AuthStateProvider;
+use crate::cloud_object::CloudObject;
 use crate::cloud_object::model::persistence::{CloudModel, CloudModelEvent};
 use crate::cloud_object::model::view::CloudViewModel;
-use crate::cloud_object::{CloudObject, Owner, ServerGuestSubject};
 use crate::editor::PropagateAndNoOpNavigationKeys;
 use crate::menu::{self, Menu, MenuItem, MenuItemFields};
 use crate::server::cloud_objects::update_manager::{
     ObjectOperation, UpdateManager, UpdateManagerEvent,
 };
-use crate::server::ids::ServerId;
 use crate::server::telemetry::{
     CloudObjectTelemetryMetadata, OpenedSharingDialogEvent, SharingDialogSource,
 };
+use crate::terminal::TerminalView;
+use crate::terminal::shared_session::SharedSessionActionSource;
 use crate::terminal::shared_session::permissions_manager::{
     SessionPermissionsEvent, SessionPermissionsManager,
 };
-use crate::terminal::shared_session::SharedSessionActionSource;
-use crate::terminal::TerminalView;
 use crate::ui_components::buttons::icon_button_with_color;
-use crate::ui_components::icons::Icon;
 use crate::view_components::DismissibleToast;
 use crate::word_block_editor::{
     WordBlockEditorStyles, WordBlockEditorView, WordBlockEditorViewEvent, WordBlockLayout,
     WordBlockStyles,
 };
 use crate::workspace::{ToastStack, WorkspaceAction};
-use crate::workspaces::user_workspaces::UserWorkspaces;
-use crate::{send_telemetry_from_ctx, TelemetryEvent};
+use crate::workspaces::user_workspaces::{TeamContext, UserWorkspaces, UserWorkspacesEvent};
 
 mod inheritance;
 
@@ -261,6 +264,10 @@ impl SharingDialog {
             },
         );
 
+        ctx.subscribe_to_model(&UserWorkspaces::handle(ctx), |me, _, event, ctx| {
+            me.handle_user_workspaces_event(event, ctx);
+        });
+
         let invite_form = EmailInviteForm {
             email_editor: ctx.add_typed_action_view(|ctx| {
                 let mut view = WordBlockEditorView::new(
@@ -301,6 +308,21 @@ impl SharingDialog {
         }
     }
 
+    fn handle_user_workspaces_event(
+        &mut self,
+        event: &UserWorkspacesEvent,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let changes_this_windows_policy = match event {
+            UserWorkspacesEvent::TeamsChanged => true,
+            UserWorkspacesEvent::WindowTeamChanged { window_id } => *window_id == ctx.window_id(),
+            _ => false,
+        };
+        if changes_this_windows_policy {
+            ctx.notify();
+        }
+    }
+
     fn handle_update_manager_event(
         &mut self,
         event: &UpdateManagerEvent,
@@ -327,9 +349,9 @@ impl SharingDialog {
                 CloudModelEvent::ObjectPermissionsUpdated { type_and_id, .. } => type_and_id,
                 CloudModelEvent::ObjectDeleted { .. } => return,
                 CloudModelEvent::ObjectForceExpanded { .. } => return,
-                CloudModelEvent::ObjectSynced { .. } | CloudModelEvent::InitialLoadCompleted => {
-                    return
-                }
+                CloudModelEvent::ObjectSynced { .. }
+                | CloudModelEvent::InitialLoadCompleted
+                | CloudModelEvent::EnvironmentLastTaskRunTimestampsUpdated => return,
             };
 
             if event_object_id.sync_id().into_server() == Some(target_server_id) {
@@ -374,10 +396,10 @@ impl SharingDialog {
         } = event
         {
             // Check if this event is for the conversation we're currently showing
-            if let Some(ShareableObject::AIConversation(target_id)) = &self.target {
-                if target_id == conversation_id {
-                    self.refresh_object_permission_states(ctx);
-                }
+            if let Some(ShareableObject::AIConversation(target_id)) = &self.target
+                && target_id == conversation_id
+            {
+                self.refresh_object_permission_states(ctx);
             }
         }
     }
@@ -401,13 +423,24 @@ impl SharingDialog {
             .is_some_and(|target| matches!(target, ShareableObject::Session { .. }))
     }
 
+    pub(crate) fn has_shared_session_link(&self, app: &AppContext) -> bool {
+        self.has_shared_session_target() && self.target_link(app).is_some()
+    }
+
     pub fn show_qr_code(&mut self, ctx: &mut ViewContext<Self>) {
-        if matches!(self.target, Some(ShareableObject::Session { .. })) {
+        if self.has_shared_session_link(ctx) {
             self.set_open_menu(OpenMenuState::None, ctx);
             self.mode = SharingDialogMode::QrCode;
             ctx.focus_self();
             ctx.notify();
         }
+    }
+
+    pub(crate) fn refresh_shared_session_link(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.mode == SharingDialogMode::QrCode && !self.has_shared_session_link(ctx) {
+            self.mode = SharingDialogMode::Access;
+        }
+        ctx.notify();
     }
 
     /// Returns `true` if the target is an AI conversation that cannot be shared.
@@ -438,6 +471,12 @@ impl SharingDialog {
             .and_then(|id| CloudModel::as_ref(app).get_by_uid(&id.uid()))
     }
 
+    fn window_team_uid(&self, app: &AppContext) -> Option<ServerId> {
+        UserWorkspaces::as_ref(app)
+            .team_for_view_handle(&self.self_handle, app)
+            .map(|team| team.uid)
+    }
+
     /// The name of the targeted object.
     fn targeted_object_name(&self, app: &AppContext) -> String {
         self.target
@@ -457,12 +496,16 @@ impl SharingDialog {
         self.target.is_some() && self.access_level(app).can_edit_access()
     }
 
+    fn team_scope<'a>(&self, app: &'a AppContext) -> TeamContext<'a> {
+        UserWorkspaces::as_ref(app).team_context(&self.self_handle, app)
+    }
+
     fn can_anyone_with_link_share(&self, app: &AppContext) -> bool {
-        UserWorkspaces::as_ref(app).is_anyone_with_link_sharing_enabled()
+        UserWorkspaces::as_ref(app).is_anyone_with_link_sharing_enabled(&self.team_scope(app))
     }
 
     fn can_direct_link_share(&self, app: &AppContext) -> bool {
-        UserWorkspaces::as_ref(app).is_direct_link_sharing_enabled()
+        UserWorkspaces::as_ref(app).is_direct_link_sharing_enabled(&self.team_scope(app))
     }
 
     /// The editability state of the object.
@@ -502,28 +545,24 @@ impl SharingDialog {
                                 if let Owner::User {
                                     user_uid: owner_uid,
                                 } = permissions.space
+                                    && owner_uid == user_uid
                                 {
-                                    if owner_uid == user_uid {
-                                        return Some(SharingAccessLevel::Full);
-                                    }
+                                    return Some(SharingAccessLevel::Full);
                                 }
                                 // Check if user is on the owning team (for team-owned conversations)
-                                if let Owner::Team { team_uid } = permissions.space {
-                                    if UserWorkspaces::as_ref(app).current_team_uid()
-                                        == Some(team_uid)
-                                    {
-                                        return Some(SharingAccessLevel::Full);
-                                    }
+                                if let Owner::Team { team_uid } = permissions.space
+                                    && self.window_team_uid(app) == Some(team_uid)
+                                {
+                                    return Some(SharingAccessLevel::Full);
                                 }
                                 // Check if user is in guests
                                 let user_firebase_uid = user_uid.to_string();
                                 permissions.guests.iter().find_map(|guest| {
                                     if let ServerGuestSubject::User { firebase_uid } =
                                         &guest.subject
+                                        && firebase_uid == &user_firebase_uid
                                     {
-                                        if firebase_uid == &user_firebase_uid {
-                                            return Some(guest.access_level.into());
-                                        }
+                                        return Some(guest.access_level.into());
                                     }
                                     None
                                 })
@@ -537,7 +576,7 @@ impl SharingDialog {
                     }
                 }
             }
-            Some(ShareableObject::Session { ref handle, .. }) => {
+            Some(ShareableObject::Session { handle, .. }) => {
                 // Sharer always has Full access.
                 if handle.upgrade(app).is_some_and(|handle| {
                     handle
@@ -550,19 +589,18 @@ impl SharingDialog {
 
                 if let Some(owner) = self.owner(app) {
                     // If we are the user owner, we have Full access.
-                    if let Some(user_uid) = AuthStateProvider::as_ref(app).get().user_id() {
-                        if owner.is_user(user_uid) {
-                            return SharingAccessLevel::Full;
-                        }
+                    if let Some(user_uid) = AuthStateProvider::as_ref(app).get().user_id()
+                        && owner.is_user(user_uid)
+                    {
+                        return SharingAccessLevel::Full;
                     }
                     // Team members of owning team have Full access.
-                    if let Subject::Team(team_kind) = owner {
-                        if UserWorkspaces::as_ref(app)
-                            .current_team_uid()
+                    if let Subject::Team(team_kind) = owner
+                        && self
+                            .window_team_uid(app)
                             .is_some_and(|current| current == team_kind.team_uid())
-                        {
-                            return SharingAccessLevel::Full;
-                        }
+                    {
+                        return SharingAccessLevel::Full;
                     }
                 }
 
@@ -573,28 +611,24 @@ impl SharingDialog {
                     level = level.max(link_level);
                 }
 
-                if let Some(team_level) = self.team_sharing_state.access_level {
-                    if let Some(TeamKind::SharedSessionTeam { ref team_uid, .. }) =
+                if let Some(team_level) = self.team_sharing_state.access_level
+                    && let Some(TeamKind::SharedSessionTeam { ref team_uid, .. }) =
                         self.team_sharing_state.team
-                    {
-                        if UserWorkspaces::as_ref(app)
-                            .current_team_uid()
-                            .is_some_and(|current| current == *team_uid)
-                        {
-                            level = level.max(team_level);
-                        }
-                    }
+                    && self
+                        .window_team_uid(app)
+                        .is_some_and(|current| current == *team_uid)
+                {
+                    level = level.max(team_level);
                 }
 
-                if let Some(user_uid) = AuthStateProvider::as_ref(app).get().user_id() {
-                    if let Some(guest_level) = self
+                if let Some(user_uid) = AuthStateProvider::as_ref(app).get().user_id()
+                    && let Some(guest_level) = self
                         .guest_states
                         .iter()
                         .find(|guest| guest.subject.is_user(user_uid))
                         .map(|guest| guest.current_access_level)
-                    {
-                        level = level.max(guest_level);
-                    }
+                {
+                    level = level.max(guest_level);
                 }
 
                 level
@@ -661,13 +695,12 @@ impl SharingDialog {
                 // Check if team has Full access - if so, team is the owner.
                 if let Some(TeamKind::SharedSessionTeam { team_uid, name }) =
                     self.team_sharing_state.team.as_ref()
+                    && self.team_sharing_state.access_level == Some(SharingAccessLevel::Full)
                 {
-                    if self.team_sharing_state.access_level == Some(SharingAccessLevel::Full) {
-                        return Some(Subject::Team(TeamKind::SharedSessionTeam {
-                            team_uid: *team_uid,
-                            name: name.clone(),
-                        }));
-                    }
+                    return Some(Subject::Team(TeamKind::SharedSessionTeam {
+                        team_uid: *team_uid,
+                        name: name.clone(),
+                    }));
                 }
 
                 // Otherwise, the sharer is the owner.
@@ -827,7 +860,8 @@ impl SharingDialog {
                         // Convert ServerGuestSubject to Subject
                         let subject = match &guest.subject {
                             ServerGuestSubject::User { firebase_uid } => {
-                                let user_uid = crate::auth::UserUid::new(firebase_uid);
+                                let user_uid =
+                                    warp_server_auth::user_uid::UserUid::new(firebase_uid);
                                 Some(super::Subject::User(super::UserKind::Account(user_uid)))
                             }
                             ServerGuestSubject::PendingUser { email } => {
@@ -985,14 +1019,16 @@ impl SharingDialog {
             let is_session = matches!(self.target, Some(ShareableObject::Session { .. }));
 
             self.guest_menu.update(ctx, |menu, ctx| {
-                let mut items = vec![MenuItemFields::new(SharingAccessLevel::View.label())
-                    .with_on_select_action(SharingDialogAction::SetGuestAccessLevel(
-                        SharingAccessLevel::View,
-                    ))
-                    .with_disabled(
-                        inherited_access && current_access_level >= SharingAccessLevel::View,
-                    )
-                    .into_item()];
+                let mut items = vec![
+                    MenuItemFields::new(SharingAccessLevel::View.label())
+                        .with_on_select_action(SharingDialogAction::SetGuestAccessLevel(
+                            SharingAccessLevel::View,
+                        ))
+                        .with_disabled(
+                            inherited_access && current_access_level >= SharingAccessLevel::View,
+                        )
+                        .into_item(),
+                ];
 
                 // Only add Edit option if not an AI conversation
                 if !is_ai_conversation {
@@ -1088,7 +1124,7 @@ impl SharingDialog {
         };
 
         let Some(handle) = handle.upgrade(ctx) else {
-            log::error!(
+            report_error!(
                 "Unable to upgrade handle to TerminalView when removing guest from session"
             );
             return;
@@ -1193,7 +1229,7 @@ impl SharingDialog {
         };
 
         let Some(handle) = handle.upgrade(ctx) else {
-            log::error!(
+            report_error!(
                 "Unable to upgrade handle to TerminalView when setting guest ACL for session"
             );
             return;
@@ -1218,7 +1254,7 @@ impl SharingDialog {
     fn remove_targeted_guest_for_conversation(
         &mut self,
         guest_idx: usize,
-        conversation_id: crate::ai::agent::conversation::AIConversationId,
+        conversation_id: ai_types::AIConversationId,
         ctx: &mut ViewContext<Self>,
     ) {
         let Some(guest) = self.guest_states.get(guest_idx) else {
@@ -1260,7 +1296,7 @@ impl SharingDialog {
         &mut self,
         guest_idx: usize,
         access_level: SharingAccessLevel,
-        conversation_id: crate::ai::agent::conversation::AIConversationId,
+        conversation_id: ai_types::AIConversationId,
         ctx: &mut ViewContext<Self>,
     ) {
         let guest_email = match self.guest_states.get(guest_idx) {
@@ -1302,7 +1338,7 @@ impl SharingDialog {
         &mut self,
         guest_emails: Vec<String>,
         access_level: SharingAccessLevel,
-        conversation_id: crate::ai::agent::conversation::AIConversationId,
+        conversation_id: ai_types::AIConversationId,
         ctx: &mut ViewContext<Self>,
     ) {
         // Get the conversation's server_id from metadata
@@ -1366,11 +1402,13 @@ impl SharingDialog {
         let is_ai_conversation = matches!(self.target, Some(ShareableObject::AIConversation(_)));
 
         self.invite_form.access_level_menu.update(ctx, |menu, ctx| {
-            let mut items = vec![MenuItemFields::new(SharingAccessLevel::View.label())
-                .with_on_select_action(SharingDialogAction::SetInviteAccessLevel(
-                    SharingAccessLevel::View,
-                ))
-                .into_item()];
+            let mut items = vec![
+                MenuItemFields::new(SharingAccessLevel::View.label())
+                    .with_on_select_action(SharingDialogAction::SetInviteAccessLevel(
+                        SharingAccessLevel::View,
+                    ))
+                    .into_item(),
+            ];
 
             // Only add Edit option if not an AI conversation
             if !is_ai_conversation {
@@ -1603,6 +1641,12 @@ impl SharingDialog {
 
     /// Send all pending email invitations.
     fn send_invitations(&mut self, ctx: &mut ViewContext<Self>) {
+        // The window can change teams after the form renders.
+        if !self.can_direct_link_share(ctx) {
+            ctx.notify();
+            return;
+        }
+
         let form_state = self.invite_form_state(ctx);
         if !form_state.is_valid() {
             return;
@@ -1621,7 +1665,9 @@ impl SharingDialog {
             }
             Some(ShareableObject::Session { handle, .. }) => {
                 let Some(handle) = handle.upgrade(ctx) else {
-                    log::error!("Unable to upgrade handle to TerminalView when sending email invitations for session");
+                    report_error!(
+                        "Unable to upgrade handle to TerminalView when sending email invitations for session"
+                    );
                     return;
                 };
 
@@ -2121,17 +2167,17 @@ impl SharingDialog {
         // to add permissions for.
         let team_kind = if can_edit_access {
             TeamKind::Team {
-                team_uid: UserWorkspaces::as_ref(app).current_team_uid()?,
+                team_uid: self.window_team_uid(app)?,
             }
         } else {
             self.team_sharing_state.team.clone()?
         };
         // If this team is the owner of the object, don't render this team sharing ACL since
         // we already rendered the team as the owner (and you can't change ACLs on it).
-        if let Some(Subject::Team(team_owner)) = self.owner(app) {
-            if team_owner.team_uid() == team_kind.team_uid() {
-                return None;
-            }
+        if let Some(Subject::Team(team_owner)) = self.owner(app)
+            && team_owner.team_uid() == team_kind.team_uid()
+        {
+            return None;
         }
 
         let mut subject_row = Flex::row();
@@ -2784,7 +2830,7 @@ impl SharingDialog {
             .on_click(|ctx, _, _| ctx.dispatch_typed_action(SharingDialogAction::CopyLink))
             .finish();
 
-        let qr_button = matches!(self.target, Some(ShareableObject::Session { .. })).then(|| {
+        let qr_button = self.has_shared_session_link(app).then(|| {
             self.render_footer_icon_button(
                 Icon::QrCode,
                 SharingDialogAction::ShowQrCode,
@@ -2846,9 +2892,9 @@ impl View for SharingDialog {
         let appearance = Appearance::as_ref(app);
         let theme = appearance.theme();
 
-        let (contents, width) = if self.mode == SharingDialogMode::QrCode
-            && matches!(self.target, Some(ShareableObject::Session { .. }))
-        {
+        let should_render_qr_code =
+            self.mode == SharingDialogMode::QrCode && self.has_shared_session_link(app);
+        let (contents, width) = if should_render_qr_code {
             (self.render_qr_dialog(appearance, app), QR_DIALOG_WIDTH)
         } else {
             let mut contents = Flex::column();
@@ -2916,6 +2962,11 @@ impl TypedActionView for SharingDialog {
             }
             SharingDialogAction::SetLinkPermissions(access_level) => {
                 self.set_open_menu(OpenMenuState::None, ctx);
+                // The window can change teams after the menu renders. Revocation remains allowed.
+                if access_level.is_some() && !self.can_anyone_with_link_share(ctx) {
+                    ctx.notify();
+                    return;
+                }
                 if let Some(ShareableObject::WarpDriveObject(id)) = self.target.as_ref() {
                     UpdateManager::handle(ctx).update(ctx, move |update_manager, ctx| {
                         update_manager.set_object_link_permissions(*id, *access_level, ctx);
@@ -2959,7 +3010,10 @@ impl TypedActionView for SharingDialog {
                     let Some(view) = handle.upgrade(ctx) else {
                         return;
                     };
-                    let Some(team_uid) = UserWorkspaces::as_ref(ctx).current_team_uid() else {
+                    let Some(team_uid) = UserWorkspaces::as_ref(ctx)
+                        .team_for_view(ctx)
+                        .map(|team| team.uid)
+                    else {
                         return;
                     };
 
@@ -3001,3 +3055,7 @@ impl TypedActionView for SharingDialog {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mod_tests.rs"]
+mod tests;

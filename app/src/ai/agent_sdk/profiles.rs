@@ -1,14 +1,14 @@
+use cloud_objects::ids::SyncId;
 use comfy_table::Cell;
 use serde::Serialize;
-use warp_cli::agent::AgentProfileCommand;
 use warp_cli::GlobalOptions;
+use warp_cli::agent::AgentProfileCommand;
 use warpui::{AppContext, ModelContext, SingletonEntity};
 
 use crate::ai::agent_sdk::output::{self, TableFormat};
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
 use crate::cloud_object::model::generic_string_model::StringModel;
 use crate::server::cloud_objects::update_manager::UpdateManager;
-use crate::server::ids::SyncId;
 
 /// Handle Agent Profile-related CLI commands.
 pub fn run(
@@ -40,7 +40,7 @@ impl ProfilesCommandRunner {
 
             let profiles: Vec<_> = profile_ids
                 .iter()
-                .flat_map(|id| profiles_model.get_profile_by_id(*id, ctx))
+                .flat_map(|id| profiles_model.get_profile_by_id(id, ctx))
                 .map(|profile| {
                     let name = profile.data().display_name().to_string();
                     let id = match profile.sync_id() {

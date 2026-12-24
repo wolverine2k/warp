@@ -1,12 +1,14 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use url::Url;
 use uuid::Uuid;
 #[cfg(target_family = "wasm")]
 use warp_core::context_flag::ContextFlag;
+#[cfg(target_family = "wasm")]
+use warp_web_event_bus::{WarpEvent, emit_event};
 
+use crate::ChannelState;
 #[cfg(target_family = "wasm")]
 use crate::uri::browser_url_handler::parse_current_url;
-use crate::ChannelState;
 
 #[derive(Debug)]
 /// Represents an intent parsed from a web url
@@ -159,6 +161,16 @@ impl WebIntent {
             WebIntent::Action(url) => url,
         }
     }
+
+    /// True when `url` resolves to a `ConversationView` or `SessionView` —
+    /// the two routes that anchor the web session viewer.
+    #[cfg(any(target_family = "wasm", test))]
+    pub fn is_conversation_or_session_view(url: &Url) -> bool {
+        matches!(
+            Self::try_from_url(url),
+            Ok(WebIntent::ConversationView(_) | WebIntent::SessionView(_))
+        )
+    }
 }
 
 /// Attempts to rewrite a Warp web URL into a native desktop intent URL (warp://...).
@@ -178,9 +190,7 @@ pub fn open_url_on_desktop(url: &Url) {
         | Ok(WebIntent::SessionView(intent))
         | Ok(WebIntent::CloudAgentHome(intent))
         | Ok(WebIntent::Action(intent)) => {
-            crate::platform::wasm::emit_event(crate::platform::wasm::WarpEvent::OpenOnNative {
-                url: intent.into(),
-            });
+            emit_event(WarpEvent::OpenOnNative { url: intent.into() });
         }
         _ => {
             log::warn!("Attempting to open invalid url on desktop app:{url}");

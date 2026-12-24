@@ -77,6 +77,7 @@ fn tool_result_msg(id: &str, tool_call_id: &str) -> api::Message {
                                     content: "file x content".into(),
                                     ..Default::default()
                                 }],
+                                failed_reads: vec![],
                             },
                         )),
                     },

@@ -7,9 +7,12 @@
 //! `EditorView` for the text input, which the onboarding crate doesn't
 //! depend on.
 use pathfinder_color::ColorU;
-use ui_components::{button, Component as _, Options as _};
+use ui_components::{Component as _, Options as _, button};
 use warp_core::safe_error;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::theme::Fill as ThemeFill;
 use warp_core::ui::theme::color::internal_colors;
+use warp_server_client::auth::UserAuthenticationError;
 use warpui::actions::StandardAction;
 use warpui::elements::{
     Align, Border, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Dismiss, Fill,
@@ -25,15 +28,12 @@ use warpui::{
     ViewHandle,
 };
 
-use crate::appearance::Appearance;
 use crate::auth::auth_manager::{AuthManager, AuthManagerEvent};
 use crate::auth::auth_view_modal::AuthRedirectPayload;
 use crate::auth::login_failure_notification::LoginFailureReason;
 use crate::editor::{
     EditorView, InteractionState, SingleLineEditorOptions, TextColors, TextOptions,
 };
-use crate::server::server_api::auth::UserAuthenticationError;
-use crate::themes::theme::Fill as ThemeFill;
 use crate::util::bindings::CustomAction;
 
 const MODAL_WIDTH: f32 = 460.;
@@ -153,6 +153,7 @@ impl PasteAuthTokenModalView {
                     }
                     UserAuthenticationError::DeniedAccessToken(_)
                     | UserAuthenticationError::UserAccountDisabled(_)
+                    | UserAuthenticationError::DeviceCodeRequestTimedOut { .. }
                     | UserAuthenticationError::Unexpected(_) => {
                         LoginFailureReason::FailedUserAuthentication
                     }

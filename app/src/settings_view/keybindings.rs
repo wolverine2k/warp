@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use itertools::Itertools;
+use warp_core::send_telemetry_from_ctx;
+use warp_core::ui::appearance::Appearance;
 use warp_core::ui::theme::color::internal_colors;
+use warp_errors::report_error;
 use warpui::elements::{
     Align, Border, ClippedScrollStateHandle, ClippedScrollable, ConstrainedBox, Container,
     CornerRadius, CrossAxisAlignment, DispatchEventResult, Empty, EventHandler, Fill, Flex,
@@ -17,24 +20,23 @@ use warpui::{
     AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle,
 };
 
-use super::settings_page::{
-    render_sub_header, LocalOnlyIconState, MatchData, PageType, SettingsPageMeta,
-    SettingsPageViewHandle, SettingsWidget,
-};
 use super::SettingsSection;
-use crate::appearance::Appearance;
+use super::settings_page::{
+    LocalOnlyIconState, MatchData, PageType, SettingsPageMeta, SettingsPageViewHandle,
+    SettingsWidget, render_sub_header,
+};
+use crate::TelemetryEvent;
 use crate::editor::{
     EditorView, Event as EditorEvent, PropagateAndNoOpNavigationKeys, SingleLineEditorOptions,
     TextOptions,
 };
-use crate::keyboard::{write_custom_keybinding, UserDefinedKeybinding};
+use crate::keyboard::{UserDefinedKeybinding, write_custom_keybinding};
 use crate::search_bar::SearchBar;
 use crate::settings::CloudPreferencesSettings;
 use crate::util::bindings::{
-    filter_bindings_including_keystroke, reset_keybinding_to_default, set_custom_keybinding,
-    CommandBinding,
+    CommandBinding, filter_bindings_including_keystroke, reset_keybinding_to_default,
+    set_custom_keybinding,
 };
-use crate::{send_telemetry_from_ctx, themes, TelemetryEvent};
 
 const FONT_DELTA: f32 = 2.;
 const CANCEL_SAVE_BUTTONS_SPACING: f32 = 4.0;
@@ -108,10 +110,10 @@ struct ConflictMap {
 
 impl ConflictMap {
     fn update(&mut self, old: &Option<Keystroke>, new: Option<Keystroke>) {
-        if let Some(old) = old {
-            if let Some(old_conflict_count) = self.map.get_mut(old) {
-                *old_conflict_count = old_conflict_count.saturating_sub(1);
-            }
+        if let Some(old) = old
+            && let Some(old_conflict_count) = self.map.get_mut(old)
+        {
+            *old_conflict_count = old_conflict_count.saturating_sub(1);
         }
 
         if let Some(new) = new {
@@ -270,7 +272,7 @@ impl KeybindingRow {
                 if has_conflicting_binding {
                     keyshortcut = keyshortcut.with_style(UiComponentStyles {
                         border_width: Some(2.),
-                        border_color: Some(themes::theme::Fill::warn().into()),
+                        border_color: Some(warp_core::ui::theme::Fill::warn().into()),
                         ..Default::default()
                     });
                 }
@@ -377,8 +379,8 @@ impl KeybindingRow {
         &self,
         appearance: &Appearance,
         state: &MouseState,
-    ) -> themes::theme::Fill {
-        let main_text_color: themes::theme::Fill = appearance
+    ) -> warp_core::ui::theme::Fill {
+        let main_text_color: warp_core::ui::theme::Fill = appearance
             .theme()
             .main_text_color(appearance.theme().surface_2());
 
@@ -660,7 +662,7 @@ impl KeybindingsView {
                     ctx.notify();
                 }
                 None => {
-                    log::error!("Modifying row should exist");
+                    report_error!("Modifying row should exist");
                 }
             }
         }
@@ -692,7 +694,7 @@ impl KeybindingsView {
                     ctx.notify();
                 }
                 None => {
-                    log::error!("Modifying row should exist");
+                    report_error!("Modifying row should exist");
                 }
             }
         }
@@ -710,7 +712,7 @@ impl KeybindingsView {
                     keybinding_state.unsaved_binding = Some(key.clone());
                 }
                 None => {
-                    log::error!("Modifying row does not exist when it should");
+                    report_error!("Modifying row does not exist when it should");
                 }
             }
 
@@ -896,7 +898,7 @@ fn render_columns(
 fn render_button(
     text: &'static str,
     appearance: &Appearance,
-    line_color: themes::theme::Fill,
+    line_color: warp_core::ui::theme::Fill,
 ) -> Box<dyn Element> {
     Container::new(
         Text::new_inline(text, appearance.ui_font_family(), appearance.ui_font_size())

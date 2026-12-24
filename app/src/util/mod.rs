@@ -1,6 +1,5 @@
 pub mod bindings;
 pub mod clipboard;
-pub mod color;
 pub mod extensions;
 #[cfg(feature = "local_fs")]
 pub mod file;
@@ -20,7 +19,6 @@ pub mod vm_detection;
 pub mod windows;
 
 use std::cmp::Ordering;
-use std::fmt;
 use std::ops::Range;
 
 use itertools::Itertools;
@@ -62,29 +60,6 @@ pub fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
         result = result.checked_mul(10)?.checked_add((byte - b'0') as u32)?;
     }
     Some(result)
-}
-
-/// AsciiDebug is intended to make it easy to inspect the contents of byte slices that are mostly ASCII
-/// characters (but may not be valid unicode). It changes the output of the wrapped byte slice to
-/// a human readable string with non-ASCII characters written as hex escapes.
-///
-/// E.g. `log::info!("{:?}", &AsciiDebug(some_byte_slice));`
-pub struct AsciiDebug<'a>(pub &'a [u8]);
-
-impl fmt::Debug for AsciiDebug<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "\"")?;
-        for &byte in self.0 {
-            // Check if the byte is a standard printable character.
-            if (32..126).contains(&byte) {
-                write!(f, "{}", byte as char)?;
-            } else {
-                write!(f, "\\{{{byte:02X}}}")?;
-            }
-        }
-        write!(f, "\"")?;
-        Ok(())
-    }
 }
 
 #[test]

@@ -5,9 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ai::agent::action_result::{AnyFileContent, FileContext};
+use ai::document::AIDocumentId;
 use ai::project_context::model::ProjectContextModel;
+use ai_types::AIConversationId;
 use parking_lot::FairMutex;
-use warp_core::features::FeatureFlag;
+use warp_core::execution_mode::AppExecutionMode;
+use warp_features::FeatureFlag;
+use warp_terminal::model::BlockId;
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warpui::{
     AppContext, Entity, EntityId, ModelContext, ModelHandle, SingletonEntity, WeakModelHandle,
@@ -17,24 +22,21 @@ use super::agent_view::{AgentViewEntryOrigin, EnterAgentViewError};
 use super::block::DirectoryContext;
 use super::{ConversationSelectionEvent, ConversationSelectionHandle};
 use crate::ai::agent::conversation::{
-    AIConversation, AIConversationAutoexecuteMode, AIConversationId, ConversationStatus,
+    AIConversation, AIConversationAutoexecuteMode, ConversationStatus,
 };
 use crate::ai::agent::todos::AIAgentTodoList;
-use crate::ai::agent::{
-    AIAgentAttachment, AIAgentContext, AnyFileContent, FileContext, ImageContext,
-};
+use crate::ai::agent::{AIAgentAttachment, AIAgentContext, ImageContext};
 use crate::ai::block_context::BlockContext;
-use crate::ai::document::ai_document_model::AIDocumentId;
 use crate::ai::llms::{LLMPreferences, LLMPreferencesEvent};
 use crate::ai::outline::RepoOutlines;
 use crate::code_review::github_repo_model::GitHubRepoModel;
+use crate::terminal::TerminalModel;
 use crate::terminal::event::{BlockCompletedEvent, BlockType};
-use crate::terminal::model::block::{BlockId, BlockMetadata};
+use crate::terminal::model::block::BlockMetadata;
 use crate::terminal::model::session::Sessions;
 use crate::terminal::model_events::{ModelEvent, ModelEventDispatcher};
-use crate::terminal::TerminalModel;
 use crate::util::git::{PrInfo, RepositoryInfo};
-use crate::workspaces::user_workspaces::UserWorkspaces;
+use crate::workspaces::user_workspaces::{TeamContextResolver, UserWorkspaces};
 
 /// A non-image file picked via the "attach file" button, stored until query submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +50,14 @@ pub struct PendingFile {
 pub enum AttachmentType {
     Image,
     File,
+}
+
+/// Lightweight metadata for rendering a pending attachment without cloning its payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAttachmentSummary {
+    pub index: usize,
+    pub attachment_type: AttachmentType,
+    pub file_name: String,
 }
 
 /// A pending attachment — either an image (base64 in memory) or a file (path reference).
@@ -72,6 +82,7 @@ impl PendingAttachment {
         }
     }
 }
+
 /// Model responsible for keeping track of session context to be attached to the next AI query.
 pub struct BlocklistAIContextModel {
     terminal_model: Arc<FairMutex<TerminalModel>>,
@@ -94,6 +105,8 @@ pub struct BlocklistAIContextModel {
 
     /// The ID of the terminal surface this model is associated with.
     terminal_surface_id: EntityId,
+
+    team_context_resolver: TeamContextResolver,
 
     /// AI document ID to be included as context with the next AI query.
     /// When set, the document content will be attached as plain text context.
@@ -138,6 +151,11 @@ pub fn block_context_from_terminal_model(
     })
 }
 
+fn should_auto_attach_commands(mode: &AppExecutionMode) -> bool {
+    // A headless driver's terminal also runs checkout and setup commands on behalf of the platform.
+    FeatureFlag::AgentViewBlockContext.is_enabled() && !mode.is_headless()
+}
+
 impl BlocklistAIContextModel {
     /// Creates pending context state for a terminal surface.
     pub fn new(
@@ -145,6 +163,7 @@ impl BlocklistAIContextModel {
         model_event_dispatcher: &ModelHandle<ModelEventDispatcher>,
         terminal_model: Arc<FairMutex<TerminalModel>>,
         terminal_surface_id: EntityId,
+        team_context_resolver: TeamContextResolver,
         conversation_selection: ConversationSelectionHandle,
         ctx: &mut ModelContext<Self>,
     ) -> Self {
@@ -158,7 +177,7 @@ impl BlocklistAIContextModel {
                 }) => {
                     // If AgentViewBlockContext is enabled and we're in agent view, track user-executed
                     // blocks for auto-attachment as context.
-                    if FeatureFlag::AgentViewBlockContext.is_enabled()
+                    if should_auto_attach_commands(AppExecutionMode::as_ref(ctx))
                         && me
                             .conversation_selection
                             .as_ref(ctx)
@@ -189,9 +208,11 @@ impl BlocklistAIContextModel {
 
         ctx.subscribe_to_model(&LLMPreferences::handle(ctx), |me, _, event, ctx| {
             if let LLMPreferencesEvent::UpdatedActiveAgentModeLLM = event {
-                let llm_prefs = LLMPreferences::as_ref(ctx);
-                let vision_supported =
-                    llm_prefs.vision_supported(ctx, Some(me.terminal_surface_id));
+                let vision_supported = LLMPreferences::as_ref(ctx).vision_supported(
+                    &(me.team_context_resolver)(ctx),
+                    ctx,
+                    Some(me.terminal_surface_id),
+                );
                 if !vision_supported {
                     me.clear_pending_images(ctx);
                 }
@@ -217,6 +238,7 @@ impl BlocklistAIContextModel {
             pending_attachments: Default::default(),
             conversation_selection,
             terminal_surface_id,
+            team_context_resolver,
             pending_inline_diff_hunk_attachments: Default::default(),
             pending_document_id: None,
             auto_attached_agent_view_user_block_ids: Vec::new(),
@@ -224,7 +246,7 @@ impl BlocklistAIContextModel {
     }
 
     /// Test-only constructor that skips production subscriptions and singleton lookups.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn new_for_test(
         terminal_model: Arc<FairMutex<TerminalModel>>,
         terminal_surface_id: EntityId,
@@ -239,6 +261,7 @@ impl BlocklistAIContextModel {
             pending_attachments: Default::default(),
             conversation_selection,
             terminal_surface_id,
+            team_context_resolver: UserWorkspaces::teamless_context_resolver_for_test(),
             pending_inline_diff_hunk_attachments: Default::default(),
             pending_document_id: None,
             auto_attached_agent_view_user_block_ids: Vec::new(),
@@ -276,6 +299,19 @@ impl BlocklistAIContextModel {
     /// Returns all pending attachments (images and files) for the next query.
     pub fn pending_attachments(&self) -> &[PendingAttachment] {
         &self.pending_attachments
+    }
+
+    /// Returns lightweight metadata for all pending attachments.
+    pub fn pending_attachment_summaries(&self) -> Vec<PendingAttachmentSummary> {
+        self.pending_attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| PendingAttachmentSummary {
+                index,
+                attachment_type: attachment.attachment_type(),
+                file_name: attachment.file_name().to_owned(),
+            })
+            .collect()
     }
 
     /// Returns only the pending images for the next query.
@@ -405,11 +441,10 @@ impl BlocklistAIContextModel {
             if FeatureFlag::AgentViewBlockContext.is_enabled() {
                 for block_id in &self.auto_attached_agent_view_user_block_ids {
                     // Skip if already in pending_context_block_ids to avoid duplicates
-                    if !self.pending_context_block_ids.contains(block_id) {
-                        if let Some(block_context) = self.transform_block_to_context(block_id, true)
-                        {
-                            context.push(block_context);
-                        }
+                    if !self.pending_context_block_ids.contains(block_id)
+                        && let Some(block_context) = self.transform_block_to_context(block_id, true)
+                    {
+                        context.push(block_context);
                     }
                 }
             }
@@ -455,14 +490,14 @@ impl BlocklistAIContextModel {
         let pwd = block_metadata
             .current_working_directory()
             .map(|s| PathBuf::from(s.to_owned()));
-        if let Some(session_id) = block_metadata.session_id() {
-            if let Some(active_session) = sessions.as_ref(ctx).get(session_id) {
-                self.update_directory_context(
-                    pwd.map(|p| p.to_string_lossy().to_string()),
-                    active_session.home_dir().map(|sq| sq.to_owned()),
-                    ctx,
-                );
-            }
+        if let Some(session_id) = block_metadata.session_id()
+            && let Some(active_session) = sessions.as_ref(ctx).get(session_id)
+        {
+            self.update_directory_context(
+                pwd.map(|p| p.to_string_lossy().to_string()),
+                active_session.home_dir().map(|sq| sq.to_owned()),
+                ctx,
+            );
         }
     }
 
@@ -484,7 +519,7 @@ impl BlocklistAIContextModel {
                         .block_list()
                         .block_with_id(block_id)
                         .map(|block| {
-                            block.can_be_ai_context(terminal_model.block_list().agent_view_state())
+                            block.can_be_ai_context(terminal_model.block_list().transcript_scope())
                         })
                         .unwrap_or(false)
                 })
@@ -705,14 +740,7 @@ impl BlocklistAIContextModel {
     ) -> Option<&'a AIAgentTodoList> {
         self.selected_conversation(ctx)
             .and_then(|c| c.active_todo_list())
-            .and_then(|todo_list| {
-                // Don't show todo list if it's empty or finished
-                if todo_list.is_empty() || todo_list.is_finished() {
-                    None
-                } else {
-                    Some(todo_list)
-                }
-            })
+            .filter(|todo_list| !(todo_list.is_empty() || todo_list.is_finished()))
     }
 
     pub fn pending_query_autoexecute_override(
@@ -765,7 +793,7 @@ impl BlocklistAIContextModel {
             .block_list()
             .blocks()
             .iter()
-            .any(|block| block.can_be_ai_context(terminal_model.block_list().agent_view_state()))
+            .any(|block| block.can_be_ai_context(terminal_model.block_list().transcript_scope()))
     }
 
     /// Register a diff hunk attachment that can be referenced in future queries
@@ -832,6 +860,7 @@ impl BlocklistAIContextModel {
         AIAgentContext::Repository {
             name: repository_info.name.clone(),
             owner: repository_info.owner.clone(),
+            host: repository_info.host.clone(),
         }
     }
 
@@ -846,6 +875,7 @@ impl BlocklistAIContextModel {
             state: pr_info.state.clone(),
             draft: pr_info.draft,
             base_branch: pr_info.base_branch.clone(),
+            url: pr_info.url.clone(),
         })
     }
 

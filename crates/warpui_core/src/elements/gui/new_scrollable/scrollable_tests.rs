@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use pathfinder_color::ColorU;
-use pathfinder_geometry::vector::{vec2f, Vector2F};
+use pathfinder_geometry::vector::{Vector2F, vec2f};
 
 use super::{
     AxisConfiguration, ClippedAxisConfiguration, DualAxisConfig, NewScrollable,
@@ -237,14 +237,19 @@ impl Element for ScrollableElement {
         self.origin = Some(Point::from_vec2f(origin, ctx.scene.z_index()));
         let adjusted_origin = origin - vec2f(self.scroll_left, self.scroll_top);
 
-        for i in 0..CHILD_EVENT_HANDLER_COUNT {
-            for j in 0..CHILD_EVENT_HANDLER_COUNT {
+        for (i, row) in self
+            .elements
+            .iter_mut()
+            .enumerate()
+            .take(CHILD_EVENT_HANDLER_COUNT)
+        {
+            for (j, element) in row.iter_mut().enumerate().take(CHILD_EVENT_HANDLER_COUNT) {
                 let cell_origin = adjusted_origin
                     + vec2f(
                         i as f32 * CHILD_EVENT_HANDLER_DIMENSION,
                         j as f32 * CHILD_EVENT_HANDLER_DIMENSION,
                     );
-                self.elements[i][j].as_mut().paint(cell_origin, ctx, app);
+                element.as_mut().paint(cell_origin, ctx, app);
             }
         }
     }

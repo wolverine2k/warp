@@ -1,7 +1,12 @@
 use std::path::PathBuf;
 
+use cloud_object_models::{
+    ActionPermission, AskUserQuestionPermission, RunAgentsPermission, WriteToPtyPermission,
+};
 use uuid::Uuid;
-use warp_core::features::FeatureFlag;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
+use warp_features::FeatureFlag;
 use warpui::elements::{
     ConstrainedBox, Container, CrossAxisAlignment, Flex, MainAxisAlignment, MainAxisSize,
     ParentElement, Shrinkable, Text, Wrap,
@@ -9,22 +14,19 @@ use warpui::elements::{
 use warpui::fonts::{Properties, Weight};
 use warpui::{
     AppContext, Element, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle,
+    WeakViewHandle,
 };
 
 use crate::ai::blocklist::BlocklistAIPermissions;
+use crate::ai::execution_profiles::ExecutionProfileId;
 use crate::ai::execution_profiles::profiles::{
-    AIExecutionProfilesModel, AIExecutionProfilesModelEvent, ClientProfileId,
-};
-use crate::ai::execution_profiles::{
-    ActionPermission, AskUserQuestionPermission, RunAgentsPermission, WriteToPtyPermission,
+    AIExecutionProfilesModel, AIExecutionProfilesModelEvent,
 };
 use crate::ai::llms::LLMPreferences;
-use crate::appearance::Appearance;
 use crate::cloud_object::model::generic_string_model::StringModel;
 use crate::settings::AISettings;
-use crate::ui_components::icons::Icon;
 use crate::view_components::action_button::{ActionButton, ButtonSize, SecondaryTheme};
-use crate::TemplatableMCPServerManager;
+use crate::{TemplatableMCPServerManager, UserWorkspaces};
 
 #[derive(Debug, Clone)]
 pub enum ExecutionProfileViewAction {
@@ -36,14 +38,16 @@ pub enum ExecutionProfileViewEvent {
 }
 
 pub struct ExecutionProfileView {
-    profile_id: ClientProfileId,
+    profile_id: ExecutionProfileId,
+    self_handle: WeakViewHandle<Self>,
     edit_button: ViewHandle<ActionButton>,
 }
 
 impl ExecutionProfileView {
-    pub fn new(profile_id: ClientProfileId, ctx: &mut ViewContext<Self>) -> Self {
+    pub fn new(profile_id: ExecutionProfileId, ctx: &mut ViewContext<Self>) -> Self {
+        let self_handle = ctx.handle();
         ctx.subscribe_to_model(&AIExecutionProfilesModel::handle(ctx), |me, _, event, ctx| {
-            if matches!(event, AIExecutionProfilesModelEvent::ProfileUpdated(profile_id) if *profile_id == me.profile_id) {
+            if matches!(event, AIExecutionProfilesModelEvent::ProfileUpdated(profile_id) if profile_id == &me.profile_id) {
                 ctx.notify();
             }
         });
@@ -77,6 +81,7 @@ impl ExecutionProfileView {
 
         Self {
             profile_id,
+            self_handle,
             edit_button,
         }
     }
@@ -96,18 +101,19 @@ impl View for ExecutionProfileView {
         let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);
 
         let permissions = BlocklistAIPermissions::as_ref(app);
-        let profile = permissions.permissions_profile_for_id(app, self.profile_id);
+        let scope = UserWorkspaces::as_ref(app).team_context(&self.self_handle, app);
+        let profile = permissions.permissions_profile_for_id(&self.profile_id, &scope, app);
 
         let llm_preferences = LLMPreferences::as_ref(app);
 
         let base_model = profile
             .base_model
             .as_ref()
-            .and_then(|id| llm_preferences.get_llm_info(id))
+            .and_then(|id| llm_preferences.get_llm_info(id, app))
             .map(|info| info.display_name.clone())
             .unwrap_or_else(|| {
                 llm_preferences
-                    .get_default_base_model()
+                    .get_default_base_model(&scope, app)
                     .display_name
                     .clone()
             });
@@ -115,16 +121,26 @@ impl View for ExecutionProfileView {
         let cli_agent_model = profile
             .cli_agent_model
             .as_ref()
-            .and_then(|id| llm_preferences.get_llm_info(id))
+            .and_then(|id| llm_preferences.get_llm_info(id, app))
             .map(|info| info.display_name.clone())
-            .unwrap_or_else(|| "Auto".to_string());
+            .unwrap_or_else(|| {
+                llm_preferences
+                    .get_default_cli_agent_model(&scope, app)
+                    .display_name
+                    .clone()
+            });
 
         let computer_use_model = profile
             .computer_use_model
             .as_ref()
-            .and_then(|id| llm_preferences.get_llm_info(id))
+            .and_then(|id| llm_preferences.get_llm_info(id, app))
             .map(|info| info.display_name.clone())
-            .unwrap_or_else(|| "Auto".to_string());
+            .unwrap_or_else(|| {
+                llm_preferences
+                    .get_default_computer_use_model(&scope, app)
+                    .display_name
+                    .clone()
+            });
 
         Container::new(
             Flex::column()
@@ -536,7 +552,7 @@ fn render_pathbuf_allowlist_row(
 fn render_command_predicate_row(
     icon: Icon,
     label: String,
-    items: &[crate::settings::AgentModeCommandExecutionPredicate],
+    items: &[cloud_object_models::AgentModeCommandExecutionPredicate],
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
@@ -722,15 +738,15 @@ fn render_write_to_pty_permission_line_with_icon(
 fn render_computer_use_permission_line_with_icon(
     icon: Icon,
     label: impl Into<String>,
-    permission: &crate::ai::execution_profiles::ComputerUsePermission,
+    permission: &cloud_object_models::ComputerUsePermission,
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
     let permission_text = match permission {
-        crate::ai::execution_profiles::ComputerUsePermission::Never
-        | crate::ai::execution_profiles::ComputerUsePermission::Unknown => "Never",
-        crate::ai::execution_profiles::ComputerUsePermission::AlwaysAsk => "Always ask",
-        crate::ai::execution_profiles::ComputerUsePermission::AlwaysAllow => "Always allow",
+        cloud_object_models::ComputerUsePermission::Never
+        | cloud_object_models::ComputerUsePermission::Unknown => "Never",
+        cloud_object_models::ComputerUsePermission::AlwaysAsk => "Always ask",
+        cloud_object_models::ComputerUsePermission::AlwaysAllow => "Always allow",
     };
     render_permission_line_with_icon(icon, label, permission_text, appearance, is_ai_enabled)
 }
@@ -779,7 +795,7 @@ fn render_bool_permission_line_with_icon(
 }
 
 fn render_directory_allowlist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
@@ -793,7 +809,7 @@ fn render_directory_allowlist(
 }
 
 fn render_command_allowlist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
@@ -807,7 +823,7 @@ fn render_command_allowlist(
 }
 
 fn render_command_denylist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     is_ai_enabled: bool,
 ) -> Box<dyn Element> {
@@ -821,7 +837,7 @@ fn render_command_denylist(
 }
 
 fn render_mcp_allowlist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     app: &AppContext,
     is_ai_enabled: bool,
@@ -837,7 +853,7 @@ fn render_mcp_allowlist(
 }
 
 fn render_mcp_denylist(
-    profile: &crate::ai::execution_profiles::AIExecutionProfile,
+    profile: &cloud_object_models::AIExecutionProfile,
     appearance: &Appearance,
     app: &AppContext,
     is_ai_enabled: bool,

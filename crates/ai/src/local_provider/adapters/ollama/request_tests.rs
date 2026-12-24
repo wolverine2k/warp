@@ -340,6 +340,7 @@ fn proto_tool_result_message_becomes_role_tool_message() {
                                             content: "file x content".into(),
                                             ..Default::default()
                                         }],
+                                        failed_reads: vec![],
                                     },
                                 )),
                             },

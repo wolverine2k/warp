@@ -152,11 +152,13 @@ jobs:
           archive_dir="$RESOURCES_ROOT/archives"
 
           GIT_RELEASE_TAG="$RELEASE_TAG" \
-            script/prepare_bundled_resources "$common_dir" "$CHANNEL" release-lto
+          SKIP_SETTINGS_SCHEMA=1 \
+            script/prepare_bundled_resources "$common_dir" "$CHANNEL"
 
           GIT_RELEASE_TAG="$RELEASE_TAG" \
+          SKIP_SETTINGS_SCHEMA=1 \
           INCLUDE_WINDOWS_LICENSES=1 \
-            script/prepare_bundled_resources "$windows_dir" "$CHANNEL" release-lto
+            script/prepare_bundled_resources "$windows_dir" "$CHANNEL"
 
           mkdir -p "$archive_dir"
           tar -C "$common_dir" -czf "$archive_dir/common.tar.gz" .

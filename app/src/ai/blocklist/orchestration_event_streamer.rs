@@ -2,12 +2,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ai_types::{AIConversationId, AmbientAgentTaskId};
 use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::channel::mpsc;
 use uuid::Uuid;
 use warp_cli::agent::Harness;
-use warp_core::features::FeatureFlag;
 use warp_multi_agent_api as api;
 use warpui::r#async::{SpawnedFutureHandle, Timer};
 use warpui::{
@@ -15,21 +15,26 @@ use warpui::{
 };
 
 use super::history_model::{BlocklistAIHistoryEvent, BlocklistAIHistoryModel};
+use super::orchestration_child_tracker::{ChildSignal, OrchestrationChildTracker};
 use super::orchestration_events::{
-    build_lifecycle_event, LifecycleEventDetailPayload, LifecycleEventDetailStage,
-    OrchestrationEventService, PendingEvent, PendingEventDetail,
+    LifecycleEventDetailPayload, OrchestrationEventService, PendingEvent, PendingEventDetail,
+    build_lifecycle_event,
 };
-use crate::ai::agent::conversation::{AIAgentHarness, AIConversationId, ConversationStatus};
+use crate::ai::agent::conversation::{
+    AIAgentHarness, AIConversation, ConversationStatus, LocalChildRestorationStatus,
+};
 use crate::ai::agent::{AIAgentExchangeId, AIAgentOutputMessageType, ReceivedMessageInput};
+use crate::ai::agent_conversations_model::AgentConversationsModel;
 use crate::ai::agent_events::{
-    run_agent_event_driver, AgentEventConsumer, AgentEventConsumerControlFlow,
-    AgentEventDriverConfig, AgentEventFilter, AgentMessageEventMetadata, MessageHydrator,
-    ServerApiAgentEventSource,
+    AgentEventConsumer, AgentEventConsumerControlFlow, AgentEventDriverConfig, AgentEventFilter,
+    AgentMessageEventMetadata, MessageHydrator, ServerApiAgentEventSource, run_agent_event_driver,
 };
-use crate::ai::ambient_agents::AmbientAgentTaskId;
+use crate::ai::ambient_agents::discovery::list_direct_children;
 use crate::server::retry_strategies::is_transient_http_error;
-use crate::server::server_api::ai::{AIClient, AgentRunEvent, TaskListFilter};
+use crate::server::server_api::ai::{AIClient, AgentRunEvent, AgentRunEventKind};
 use crate::server::server_api::{ServerApi, ServerApiProvider};
+
+mod restored_children;
 
 /// Backoff schedule (seconds) for the post-restore
 /// `get_ambient_agent_task` retry on transient errors: 1s, 2s, 5s, then 10s max.
@@ -42,17 +47,24 @@ const RESTORE_FETCH_PERMANENT_BACKOFF_STEPS: &[u64] = &[30];
 const SSE_DRAIN_INTERVAL_MS: u64 = 500;
 /// Cap killed-run tombstones while keeping normal sessions well below the limit.
 const MAX_KILLED_RUN_IDS: usize = 1024;
-/// Maximum number of explicit run IDs the server accepts on a `run_ids[]` SSE stream.
-const MAX_RUN_ID_STREAM_FILTER: usize = 100;
-/// Max child runs fetched per cold-start `?ancestor_run_id=` REST seed in
-/// viewer mode. Matches the legacy `OrchestrationViewerModel` poller's value
-/// (the server caps at 100 anyway).
-const VIEWER_MODE_SEED_FETCH_LIMIT: i32 = 100;
 
 /// Per-event item delivered from the SSE background task to the entity.
 struct SseStreamItem {
     event: AgentRunEvent,
     fetched_message: Option<ReceivedMessageInput>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalChildRestorationTarget {
+    pub pane_group_id: EntityId,
+    pub terminal_id: EntityId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalChildHistoryInstallation {
+    pub conversation_id: AIConversationId,
+    pub generation: Uuid,
+    pub target: LocalChildRestorationTarget,
 }
 
 /// State for a single active SSE connection.
@@ -75,35 +87,19 @@ struct SseForwardingConsumer {
 }
 
 /// Per-event item delivered from the ancestor SSE background task to the
-/// entity. Mirrors [`SseStreamItem`] but does not currently carry a
-/// hydrated message: the only ancestor consumer today is viewer mode,
-/// which surfaces only lifecycle transitions and so skips message
-/// hydration. If/when the ancestor path picks up a non-viewer caller
-/// (e.g. a local orchestrator subscribing to its own `ancestor_run_id`
-/// stream in lieu of N per-run-ids streams for its children — see
-/// [`AncestorForwardingConsumer`]), this struct would gain a hydrated-
-/// message field analogous to [`SseStreamItem`].
+/// entity. Carries no hydrated message because the ancestor consumer only
+/// surfaces lifecycle transitions.
 struct AncestorSseStreamItem {
     event: AgentRunEvent,
 }
 
-/// Forwarding consumer used by the ancestor SSE driver. Mirrors
-/// [`SseForwardingConsumer`] but does no message hydration: the only
-/// current caller is the shared-session viewer's pill bar, which only
-/// surfaces lifecycle events.
-///
-/// Future direction: a local orchestrator could subscribe to its own
-/// `ancestor_run_id` stream (one SSE per parent family) instead of
-/// having each local child open its own per-run-ids stream. At that
-/// point this consumer would gain an opt-in hydrate flag analogous to
-/// [`SseForwardingConsumer::hydrate_new_messages`].
+/// Forwarding consumer used by the ancestor SSE driver. Skips message
+/// hydration because the ancestor stream surfaces lifecycle events only.
 struct AncestorForwardingConsumer {
     tx: mpsc::UnboundedSender<AncestorSseStreamItem>,
 }
 
-/// State for an ancestor SSE connection. Mirrors [`SseConnectionState`]
-/// but parameterised on [`AncestorSseStreamItem`] because the only
-/// current caller (viewer mode) does not hydrate messages.
+/// State for an ancestor SSE connection.
 struct AncestorSseConnectionState {
     event_receiver: mpsc::UnboundedReceiver<AncestorSseStreamItem>,
     generation: u64,
@@ -197,6 +193,8 @@ impl AgentEventConsumer for SseForwardingConsumer {
 /// removed from the history model.
 #[derive(Default)]
 struct ConversationStreamState {
+    local_child_restoration_target: Option<LocalChildRestorationTarget>,
+    local_child_restoration_generation: Option<Uuid>,
     /// Run IDs the SSE filter watches for this conversation. When the
     /// conversation has any orchestration role, this contains its own
     /// `self_run_id` (its inbox — used both for parent→child traffic on
@@ -206,10 +204,12 @@ struct ConversationStreamState {
     /// Last fully handled event sequence number. 0 means "no events
     /// processed yet".
     event_cursor: i64,
-    /// Message IDs awaiting server-side `mark_delivered` confirmation,
-    /// triggered when the recipient streams a `MessagesReceivedFromAgents`
-    /// chunk through `BlocklistAIHistoryEvent::UpdatedStreamingExchange`.
-    pending_message_ids: Vec<String>,
+    /// Message IDs already confirmed delivered (or in flight), so repeated updates of a streaming
+    /// exchange do not reissue the same confirmation.
+    confirmed_message_ids: HashSet<String>,
+    /// Lifecycle event IDs already confirmed delivered (or in flight), so repeated updates of a
+    /// streaming exchange do not reissue the same confirmation.
+    confirmed_lifecycle_event_ids: HashSet<String>,
     /// Local consumers (terminal pane id for an open agent view, driver
     /// model id for `agent_sdk`) that need events delivered to this
     /// conversation.
@@ -219,6 +219,8 @@ struct ConversationStreamState {
     /// metadata, so this lets us recognize dormant local Claude children
     /// without relying on `ServerAIConversationMetadata`.
     harness: Option<Harness>,
+    /// Whether a task request to resolve the execution harness is in progress.
+    harness_fetch_in_flight: bool,
     /// Active SSE connection, if one is open.
     sse_connection: Option<SseConnectionState>,
     /// Active wake-only listener for dormant local Claude children, if one is
@@ -229,6 +231,9 @@ struct ConversationStreamState {
     /// Consecutive `get_ambient_agent_task` failure count for the
     /// post-restore retry loop; resets on success.
     restore_fetch_failures: usize,
+    /// Primary-mode child tracker for this orchestrator family. `None` until
+    /// the family drain creates one on the first batch it handles.
+    tracker: Option<OrchestrationChildTracker>,
 }
 
 /// Per-orchestrator SSE stream state. Parallels [`ConversationStreamState`]
@@ -259,15 +264,19 @@ struct OrchestratorStreamState {
     /// `last_event_sequence` field on each viewer pane's local
     /// orchestrator-placeholder conversation; written through
     /// [`OrchestrationEventStreamer::persist_event_cursor`] on every
-    /// advance, which also persists it to SQLite. Initialized from
-    /// `max(child.last_event_sequence, locally persisted cursor)` on cold
-    /// start.
+    /// advance, which also persists it to SQLite. Initialized from the locally processed cursor.
     event_cursor: i64,
     /// `true` once the cold-start REST seed has been applied. Used to gate
     /// SSE-open until the seed has populated `known_children` and the
     /// cursor, so a replay does not generate spurious `ChildSpawned` events
     /// for already-known children.
     seeded: bool,
+    /// `true` while the cold-start REST seed request is in progress.
+    seed_fetch_in_flight: bool,
+    seed_generation: Option<Uuid>,
+    /// Observer-mode child tracker for this orchestrator family. `None` until
+    /// the family drain creates one on the first batch it handles.
+    tracker: Option<OrchestrationChildTracker>,
 }
 
 /// Async network coordinator for v2 orchestration event delivery via SSE.
@@ -299,7 +308,12 @@ pub struct OrchestrationEventStreamer {
     killed_run_id_order: VecDeque<String>,
 }
 
+#[allow(private_interfaces)]
 pub enum OrchestrationEventStreamerEvent {
+    LocalChildHistoryPrepared {
+        installation: LocalChildHistoryInstallation,
+        conversation: Box<AIConversation>,
+    },
     DormantClaudeWakeReady {
         conversation_id: AIConversationId,
         wake_message: AgentMessageEventMetadata,
@@ -316,19 +330,111 @@ pub enum OrchestrationEventStreamerEvent {
         run_id: String,
         status: ConversationStatus,
     },
+    /// Lifecycle transition observed on an owner-side stream for a watched run.
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    WatchedRunStatusChanged {
+        owner_conversation_id: AIConversationId,
+        run_id: String,
+        status: ConversationStatus,
+    },
 }
 
 /// Outcome of selecting the SSE wire filter for an owner-side conversation.
 enum DesiredSseFilter {
     /// Open (or keep) a stream with this filter.
     Filter(AgentEventFilter),
-    /// Nothing to watch yet (no watched run IDs); do not open a stream.
+    /// Nothing to watch yet; do not open a stream.
     NoFilter,
-    /// The conversation is a parent with more watched children than the
-    /// explicit `run_ids[]` stream allows and parent-family ancestor
-    /// streaming is unavailable. The payload is the watched-run-id total,
-    /// used only for diagnostics.
-    UnsupportedRunIdCount(usize),
+}
+
+/// Which family-event consumer role a drain is servicing: parent-self delivery
+/// (Primary only) and cursor authority (Primary pushes the server cursor,
+/// Observer persists locally only). Says nothing about authenticated ownership
+/// or pane capability.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FamilyDrainMode {
+    Primary,
+    Observer,
+}
+
+/// Classification of a single event from a parent-family (`include_self`)
+/// SSE stream. Produced by [`classify_family_event`] and fanned out by
+/// [`OrchestrationEventStreamer::drain_family_events`].
+#[derive(Debug, PartialEq)]
+enum FamilyEvent {
+    /// Inbox message or lifecycle event on the parent's own run. Delivered by
+    /// a Primary consumer; dropped by an Observer.
+    ParentSelf(AgentRunEvent),
+    /// `child_agent_started` on the parent run; the child run id is the
+    /// event's `ref_id`.
+    ChildStarted { child_run_id: String },
+    /// `run_session_linked` on a child run; the session UUID is the event's
+    /// `ref_id`, letting the tracker fill in `session_id` without a fetch.
+    ChildSessionLinked {
+        child_run_id: String,
+        session_uuid: String,
+    },
+    /// A recognised lifecycle event on a child run.
+    ChildLifecycle {
+        child_run_id: String,
+        kind: api::LifecycleEventType,
+    },
+    /// Anything else (unrecognised type, malformed discovery/session event):
+    /// advances the cursor only, for forward compatibility.
+    Opaque,
+}
+
+/// Classifies one family-stream event relative to the parent's own
+/// `self_run_id`. Discovery (`child_agent_started`) is recognised only on
+/// the parent's own run; session links and lifecycle events are recognised
+/// only on other (child) runs; the parent's own inbox/lifecycle events
+/// become [`FamilyEvent::ParentSelf`]; everything else is
+/// [`FamilyEvent::Opaque`].
+fn classify_family_event(event: &AgentRunEvent, self_run_id: &str) -> FamilyEvent {
+    if event.kind == AgentRunEventKind::WaitedOn {
+        return if event.waited_on_by(self_run_id).is_some() {
+            FamilyEvent::ParentSelf(event.clone())
+        } else {
+            FamilyEvent::Opaque
+        };
+    }
+    let is_self = event.run_id == self_run_id;
+    match (is_self, &event.kind) {
+        (true, AgentRunEventKind::ChildAgentStarted) => match event.ref_id.as_deref() {
+            Some(child_run_id) if !child_run_id.is_empty() => FamilyEvent::ChildStarted {
+                child_run_id: child_run_id.to_string(),
+            },
+            // A discovery event with no child run id is unusable.
+            _ => FamilyEvent::Opaque,
+        },
+        (false, AgentRunEventKind::RunSessionLinked) => match event.ref_id.as_deref() {
+            Some(session_uuid) if !session_uuid.is_empty() => FamilyEvent::ChildSessionLinked {
+                child_run_id: event.run_id.clone(),
+                session_uuid: session_uuid.to_string(),
+            },
+            _ => FamilyEvent::Opaque,
+        },
+        (false, event_type) => match event_type.lifecycle_type() {
+            Some(kind) => FamilyEvent::ChildLifecycle {
+                child_run_id: event.run_id.clone(),
+                kind,
+            },
+            // A child `new_message` or any unrecognised type: not actionable
+            // by the tracker (the viewer drops it, the owner has no delivery
+            // path for another run's inbox).
+            None => FamilyEvent::Opaque,
+        },
+        (true, AgentRunEventKind::NewMessage) => FamilyEvent::ParentSelf(event.clone()),
+        (true, event_type) => {
+            // The parent's own lifecycle events are ParentSelf; unrecognised
+            // self events advance the cursor only.
+            if event_type.lifecycle_type().is_some() {
+                FamilyEvent::ParentSelf(event.clone())
+            } else {
+                FamilyEvent::Opaque
+            }
+        }
+    }
 }
 
 impl OrchestrationEventStreamer {
@@ -409,6 +515,472 @@ impl OrchestrationEventStreamer {
         }
     }
 
+    // ---- Unified family drain ------------------------------------------
+
+    /// Primary cursor authority for the family drain: persists the cursor to
+    /// SQLite and pushes it to the server, which only the Primary consumer of
+    /// a run may do.
+    fn persist_cursor_local_and_server(
+        &mut self,
+        conversation_id: AIConversationId,
+        sequence: i64,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        self.persist_event_cursor(conversation_id, sequence, ctx);
+    }
+
+    /// Observer cursor authority for the family drain: persist to SQLite
+    /// only, never pushing the server cursor (only a Primary consumer may
+    /// write the server-side cursor). Monotonic: folds in the conversation's
+    /// already-persisted sequence.
+    fn persist_cursor_local_only(
+        &mut self,
+        conversation_id: AIConversationId,
+        sequence: i64,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let persisted = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .and_then(|conversation| conversation.last_event_sequence())
+            .unwrap_or(0);
+        let effective = sequence.max(persisted);
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |model, ctx| {
+            model.update_event_sequence(conversation_id, effective, ctx);
+        });
+    }
+
+    /// Fans out one family (`include_self`) SSE batch: classifies each event
+    /// and routes it to the tracker (discovery / session-link / lifecycle) or
+    /// Primary parent-self delivery (`ParentSelf`), then advances the cursor
+    /// with consumer-appropriate authority.
+    ///
+    /// The tracker is passed by value and returned so callers can keep it in
+    /// `self` state without a borrow conflict against `handle_event_batch`
+    /// and `killed_run_ids`. The tracker is the sole status writer for child
+    /// status and emits `ChildStatusChanged`; child lifecycle events are also
+    /// forwarded to `handle_event_batch` in Primary mode so the parent's
+    /// `OrchestrationEventService` receives them for conversation injection.
+    #[allow(clippy::too_many_arguments)]
+    fn drain_family_events(
+        &mut self,
+        cursor_conversation_id: AIConversationId,
+        self_run_id: &str,
+        mode: FamilyDrainMode,
+        mut tracker: OrchestrationChildTracker,
+        previous_cursor: i64,
+        events: Vec<AgentRunEvent>,
+        messages: Vec<ReceivedMessageInput>,
+        ctx: &mut ModelContext<Self>,
+    ) -> OrchestrationChildTracker {
+        let max_seq = events
+            .iter()
+            .map(|event| event.sequence)
+            .max()
+            .unwrap_or(previous_cursor);
+
+        let mut parent_self_events = Vec::new();
+        // Child lifecycle events are forwarded to `handle_event_batch` as well
+        // as to the tracker, so a Primary consumer's conversation receives
+        // them as orchestration events and not just as status updates.
+        let mut child_lifecycle_for_batch = Vec::new();
+        for event in events {
+            match classify_family_event(&event, self_run_id) {
+                FamilyEvent::ParentSelf(event) => parent_self_events.push(event),
+                FamilyEvent::ChildStarted { child_run_id } => {
+                    // Create a local placeholder so the pill bar reflects the new
+                    // child immediately, without waiting for the tracker's async
+                    // metadata fetch to resolve.
+                    self.ensure_remote_child_placeholder(
+                        cursor_conversation_id,
+                        child_run_id.clone(),
+                        mode,
+                        ctx,
+                    );
+                    tracker.observe_child(
+                        &child_run_id,
+                        ChildSignal::Started,
+                        &self.killed_run_ids,
+                        ctx,
+                    );
+                }
+                FamilyEvent::ChildSessionLinked {
+                    child_run_id,
+                    session_uuid,
+                } => {
+                    tracker.observe_child(
+                        &child_run_id,
+                        ChildSignal::SessionLinked {
+                            session_uuid: session_uuid.clone(),
+                        },
+                        &self.killed_run_ids,
+                        ctx,
+                    );
+                    // Update the AgentConversationsModel task cache with the
+                    // linked session so the next pill click's
+                    // decide_child_pane_materialization gets AttachLive instead
+                    // of Pending (stale Queued/Inactive from the initial fetch).
+                    if let Ok(task_id) = child_run_id.parse::<AmbientAgentTaskId>() {
+                        AgentConversationsModel::handle(ctx).update(ctx, |model, ctx| {
+                            model.update_task_as_running_with_session(&task_id, session_uuid, ctx);
+                        });
+                    }
+                }
+                FamilyEvent::ChildLifecycle { child_run_id, kind } => {
+                    // Backstop: if this lifecycle arrives before (or instead of)
+                    // `child_agent_started`, ensure a placeholder still exists.
+                    self.ensure_remote_child_placeholder(
+                        cursor_conversation_id,
+                        child_run_id.clone(),
+                        mode,
+                        ctx,
+                    );
+                    if mode == FamilyDrainMode::Primary {
+                        child_lifecycle_for_batch.push(event);
+                    }
+                    tracker.observe_child(
+                        &child_run_id,
+                        ChildSignal::Lifecycle(kind),
+                        &self.killed_run_ids,
+                        ctx,
+                    );
+                    // On terminal lifecycle events, evict the stale cached task
+                    // (typically showing Queued from the initial discovery fetch)
+                    // and re-fetch it so the next pill click's
+                    // decide_child_pane_materialization returns LoadTranscript
+                    // instead of Pending. InProgress events are left alone
+                    // since session-linked handles the running case above.
+                    // Idle is deprecated in the proto (Succeeded supersedes it)
+                    // but can still arrive from older server builds.
+                    #[allow(deprecated)]
+                    let is_terminal = matches!(
+                        kind,
+                        api::LifecycleEventType::Succeeded
+                            | api::LifecycleEventType::Idle
+                            | api::LifecycleEventType::Failed
+                            | api::LifecycleEventType::Errored
+                            | api::LifecycleEventType::Cancelled
+                    );
+                    if is_terminal && let Ok(task_id) = child_run_id.parse::<AmbientAgentTaskId>() {
+                        AgentConversationsModel::handle(ctx).update(ctx, |model, ctx| {
+                            model.evict_and_refetch_task(&task_id, ctx);
+                        });
+                    }
+                }
+                FamilyEvent::Opaque => {}
+            }
+        }
+
+        match mode {
+            FamilyDrainMode::Primary => {
+                let mut events_for_batch = parent_self_events;
+                events_for_batch.extend(child_lifecycle_for_batch);
+                if !events_for_batch.is_empty() || !messages.is_empty() {
+                    self.handle_event_batch(
+                        cursor_conversation_id,
+                        self_run_id,
+                        previous_cursor,
+                        events_for_batch,
+                        messages,
+                        ctx,
+                    );
+                }
+                // Ensure a child-only batch still advances the Primary cursor.
+                self.persist_cursor_local_and_server(cursor_conversation_id, max_seq, ctx);
+            }
+            FamilyDrainMode::Observer => {
+                // Observer drops parent-self events and persists the cursor
+                // locally only (never pushes the server cursor).
+                self.persist_cursor_local_only(cursor_conversation_id, max_seq, ctx);
+            }
+        }
+
+        tracker
+    }
+
+    // ---- Remote-child placeholder creation (family path) -----------------
+
+    /// Creates a local `is_remote_child` placeholder for an out-of-band
+    /// (cloud) child announced by a `child_agent_started` event on the owner's
+    /// family SSE stream, so the orchestrator pill bar renders the child
+    /// immediately without waiting for the tracker's async metadata fetch.
+    ///
+    /// Idempotent: a no-op if the history model already knows this `run_id`
+    /// (e.g. an in-band child registered by `StartAgentExecutor`, a restored
+    /// placeholder, or a race-completed fetch). Passive remote views are also
+    /// skipped since they are not the authoritative process for the run.
+    fn ensure_remote_child_placeholder(
+        &mut self,
+        parent_conversation_id: AIConversationId,
+        child_run_id: String,
+        mode: FamilyDrainMode,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation_id_for_agent_id(&child_run_id)
+            .is_some()
+        {
+            // Already represented locally; nothing to do.
+            return;
+        }
+        // A Primary passive view must not impersonate the owning process.
+        // Observer is the explicit exception: its local placeholder and cursor
+        // are the representation consumed by the viewer hierarchy.
+        if mode == FamilyDrainMode::Primary && self.is_remote_run_view(parent_conversation_id, ctx)
+        {
+            return;
+        }
+        let Ok(task_id) = child_run_id.parse::<AmbientAgentTaskId>() else {
+            log::warn!(
+                "[orch-drain] ensure_remote_child_placeholder: malformed \
+                 child_run_id={child_run_id:?}; skipping"
+            );
+            return;
+        };
+        let ai_client = self.ai_client.clone();
+        ctx.spawn(
+            async move { ai_client.get_ambient_agent_task(&task_id).await },
+            move |me, result, ctx| {
+                me.finish_remote_child_placeholder(
+                    parent_conversation_id,
+                    child_run_id,
+                    mode,
+                    result,
+                    ctx,
+                );
+            },
+        );
+    }
+
+    /// Completion callback for [`Self::ensure_remote_child_placeholder`].
+    /// Creates the child `AIConversation` from the fetched task metadata and
+    /// marks it `is_remote_child` so no redundant per-child SSE is opened —
+    /// the child's events already arrive on the parent's ancestor stream.
+    fn finish_remote_child_placeholder(
+        &mut self,
+        parent_conversation_id: AIConversationId,
+        child_run_id: String,
+        _mode: FamilyDrainMode,
+        result: anyhow::Result<crate::ai::ambient_agents::task::AmbientAgentTask>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let task = match result {
+            Ok(task) => task,
+            Err(err) => {
+                log::warn!(
+                    "finish placeholder fetch-error \
+                     parent_conversation_id={parent_conversation_id:?} \
+                     child_run_id={child_run_id} error={err:#}"
+                );
+                return;
+            }
+        };
+        // Re-check: a locally-started child may have stamped this run_id
+        // while the fetch was in flight.
+        if BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation_id_for_agent_id(&child_run_id)
+            .is_some()
+        {
+            return;
+        }
+        let Some(terminal_surface_id) = BlocklistAIHistoryModel::as_ref(ctx)
+            .terminal_surface_id_for_conversation(&parent_conversation_id)
+        else {
+            log::warn!(
+                "[orch-drain] finish_remote_child_placeholder: parent conversation \
+                 {parent_conversation_id:?} has no terminal surface; \
+                 cannot create placeholder for child_run_id={child_run_id}"
+            );
+            return;
+        };
+        let name = task.display_name().to_string();
+        let fallback_title = task.title.trim().to_string();
+        let harness = agent_task_harness(&task);
+        let task_id = task.task_id;
+        log::info!(
+            "[orch-drain] creating remote-child placeholder for \
+             child_run_id={child_run_id} name={name:?} parent={parent_conversation_id:?}"
+        );
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            let child_conversation_id = history.ensure_remote_child_conversation(
+                terminal_surface_id,
+                parent_conversation_id,
+                child_run_id.clone(),
+                task_id,
+                name,
+                fallback_title,
+                harness,
+                ctx,
+            );
+            history.apply_remote_child_task_snapshot(
+                terminal_surface_id,
+                child_conversation_id,
+                &task,
+                ctx,
+            );
+        });
+
+        // If a terminal lifecycle event arrived via SSE before this async fetch
+        // resolved, the tracker already processed it but had no conversation to
+        // write status to. Apply it now so the pill badge shows the correct
+        // state rather than remaining at the placeholder default.
+        let pending_status = self
+            .streams
+            .get(&parent_conversation_id)
+            .and_then(|stream| stream.tracker.as_ref())
+            .and_then(|tracker| tracker.child_conversation_status_from_lifecycle(&child_run_id));
+        if let Some(status) = pending_status {
+            let child_info = {
+                let history = BlocklistAIHistoryModel::as_ref(ctx);
+                history
+                    .conversation_id_for_agent_id(&child_run_id)
+                    .and_then(|child_conv_id| {
+                        history
+                            .terminal_surface_id_for_conversation(&child_conv_id)
+                            .map(|surface_id| (child_conv_id, surface_id))
+                    })
+            };
+            if let Some((child_conv_id, surface_id)) = child_info {
+                BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                    history.update_conversation_status(surface_id, child_conv_id, status, ctx);
+                });
+            }
+        }
+    }
+
+    /// Owner-side family drain: reads the conversation's SSE buffer and routes
+    /// it through [`Self::drain_family_events`]. Falls back to
+    /// [`Self::drain_sse_events`] when there is no `self_run_id` yet, since
+    /// there is nothing to key a tracker on but events still need delivering.
+    fn drain_owner_family_events(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if self
+            .local_child_restoration_status(conversation_id, ctx)
+            .is_some_and(|state| state != LocalChildRestorationStatus::Restored)
+        {
+            return;
+        }
+        let Some(self_run_id) = self.self_run_id(conversation_id, ctx) else {
+            self.drain_sse_events(conversation_id, ctx);
+            return;
+        };
+        let Ok(parent_task_id) = self_run_id.parse::<AmbientAgentTaskId>() else {
+            self.drain_sse_events(conversation_id, ctx);
+            return;
+        };
+
+        let cursor;
+        let mut events = Vec::new();
+        let mut messages = Vec::new();
+        {
+            let Some(stream) = self.streams.get_mut(&conversation_id) else {
+                return;
+            };
+            cursor = stream.event_cursor;
+            let Some(sse) = stream.sse_connection.as_mut() else {
+                return;
+            };
+            while let Ok(Some(item)) = sse.event_receiver.try_next() {
+                if item.event.sequence > cursor {
+                    if let Some(message) = item.fetched_message {
+                        messages.push(message);
+                    }
+                    events.push(item.event);
+                }
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+
+        let tracker = self
+            .streams
+            .get_mut(&conversation_id)
+            .and_then(|stream| stream.tracker.take())
+            .unwrap_or_else(|| OrchestrationChildTracker::new(parent_task_id));
+        let tracker = self.drain_family_events(
+            conversation_id,
+            &self_run_id,
+            FamilyDrainMode::Primary,
+            tracker,
+            cursor,
+            events,
+            messages,
+            ctx,
+        );
+        if let Some(stream) = self.streams.get_mut(&conversation_id) {
+            stream.tracker = Some(tracker);
+        }
+    }
+
+    /// Viewer-side family drain: reads the orchestrator's ancestor SSE buffer
+    /// and routes it through [`Self::drain_family_events`] as an Observer,
+    /// then mirrors the advanced cursor onto the in-memory entry and every
+    /// registered viewer placeholder.
+    fn drain_viewer_family_events(
+        &mut self,
+        parent_task_id: AmbientAgentTaskId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let self_run_id = parent_task_id.to_string();
+
+        let cursor;
+        let mut events = Vec::new();
+        {
+            let Some(entry) = self.viewer_mode_orchestrators.get_mut(&parent_task_id) else {
+                return;
+            };
+            cursor = entry.event_cursor;
+            let Some(sse) = entry.sse_connection.as_mut() else {
+                return;
+            };
+            while let Ok(Some(item)) = sse.event_receiver.try_next() {
+                if item.event.sequence > cursor {
+                    events.push(item.event);
+                }
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+
+        let placeholders = self.viewer_mode_placeholders(parent_task_id);
+        let Some(primary_placeholder) = placeholders.first().copied() else {
+            return;
+        };
+        let max_seq = events
+            .iter()
+            .map(|event| event.sequence)
+            .max()
+            .unwrap_or(cursor);
+
+        let tracker = self
+            .viewer_mode_orchestrators
+            .get_mut(&parent_task_id)
+            .and_then(|entry| entry.tracker.take())
+            .unwrap_or_else(|| OrchestrationChildTracker::new(parent_task_id));
+        let tracker = self.drain_family_events(
+            primary_placeholder,
+            &self_run_id,
+            FamilyDrainMode::Observer,
+            tracker,
+            cursor,
+            events,
+            Vec::new(),
+            ctx,
+        );
+        if let Some(entry) = self.viewer_mode_orchestrators.get_mut(&parent_task_id) {
+            entry.tracker = Some(tracker);
+            entry.event_cursor = entry.event_cursor.max(max_seq);
+        }
+        // Mirror the advanced cursor onto every registered viewer placeholder.
+        for placeholder in placeholders {
+            self.persist_cursor_local_only(placeholder, max_seq, ctx);
+        }
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn persist_dormant_claude_wake_cursor(
         &mut self,
@@ -442,7 +1014,7 @@ impl OrchestrationEventStreamer {
     /// looking them up via `ServerApiProvider`. Lets unit tests inject a
     /// `MockAIClient` while still subscribing to `BlocklistAIHistoryModel`.
     #[cfg(test)]
-    pub(super) fn new_with_clients_for_test(
+    pub(crate) fn new_with_clients_for_test(
         ai_client: Arc<dyn AIClient>,
         server_api: Arc<ServerApi>,
         ctx: &mut ModelContext<Self>,
@@ -553,43 +1125,36 @@ impl OrchestrationEventStreamer {
         }
     }
 
+    /// Pure eligibility check for [`Self::register_parent_on_wait`]: passive views of runs hosted
+    /// elsewhere (shared-session viewers, remote-child placeholders) never register because the
+    /// owning process owns the inbox (mirrors the `is_eligible` exclusion); and an established
+    /// parent needs no re-fetch because the live ancestor stream already discovers new children
+    /// via the server `parent_run_id` JOIN. Child conversations ARE eligible: with multi-level
+    /// orchestration a mid-tree node is simultaneously a child and a parent candidate, so a child
+    /// blocked on `wait_for_events` must still confirm whether it has children of its own.
+    fn should_register_parent_on_wait(
+        &self,
+        conversation_id: AIConversationId,
+        ctx: &warpui::AppContext,
+    ) -> bool {
+        !self.is_remote_run_view(conversation_id, ctx)
+            && !self.is_parent_agent_conversation(conversation_id, ctx)
+    }
+
     /// Confirms parent status against the server when an orchestrator blocks
     /// on `wait_for_events`, registering it for the owner-side ancestor
     /// stream. This is the trigger that lets a parent learn about children
     /// created out-of-band (Oz CLI / web API), which never flowed through
     /// [`Self::register_watched_run_id`]. Once the parent role is established
     /// it is permanent for the conversation's life, so subsequent waits
-    /// short-circuit on the already-parent check below.
+    /// short-circuit in [`Self::should_register_parent_on_wait`]. The fetch
+    /// below exists only to make the initial not-parent -> parent transition.
     pub fn register_parent_on_wait(
         &mut self,
         conversation_id: AIConversationId,
         ctx: &mut ModelContext<Self>,
     ) {
-        if !FeatureFlag::WaitForEventsParentRegistration.is_enabled() {
-            return;
-        }
-        // One-level-tree invariant: a child can never also be a parent, so
-        // skip the server fetch. The child still receives its own inbox via
-        // the existing `is_eligible` -> `RunIds(self)` stream, so there is no
-        // regression.
-        let is_child = BlocklistAIHistoryModel::as_ref(ctx)
-            .conversation(&conversation_id)
-            .is_some_and(|c| c.has_parent_agent());
-        if is_child {
-            return;
-        }
-        // Passive views of a run hosted elsewhere (shared-session viewers,
-        // remote-child placeholders) must not register: the owning process
-        // owns the inbox. Mirrors the `is_eligible` exclusion and avoids a
-        // wasted `get_ambient_agent_task` fetch.
-        if self.is_remote_run_view(conversation_id, ctx) {
-            return;
-        }
-        // Already a known parent: the live ancestor stream already discovers
-        // new children via the server `parent_run_id` JOIN, so no re-fetch is
-        // needed. The fetch below exists only to make the initial
-        // not-parent -> parent transition.
-        if self.is_parent_agent_conversation(conversation_id, ctx) {
+        if !self.should_register_parent_on_wait(conversation_id, ctx) {
             return;
         }
         // No run_id yet (rare): nothing to query the server with; the next
@@ -611,8 +1176,7 @@ impl OrchestrationEventStreamer {
 
     /// Completes the wait-time parent registration fetch. A non-empty
     /// `children` list confirms the conversation is an orchestrator: install
-    /// the children and reevaluate eligibility, which (with
-    /// `OwnerOrchestrationAncestorStreamer` on) opens the
+    /// the children and reevaluate eligibility, opening the
     /// `AncestorRunId { include_self: true }` stream that thereafter tracks
     /// all children dynamically. Empty children means it is not a parent; an
     /// error is a graceful no-op (the next wait re-checks).
@@ -641,11 +1205,10 @@ impl OrchestrationEventStreamer {
             .map(|stream| stream.event_cursor)
             .unwrap_or(0);
         self.apply_task_children(conversation_id, &task, base_cursor);
-        // Mirror `register_watched_run_id`: also watch `self_run_id` so the
-        // parent's own inbox is delivered if `desired_sse_filter` falls back to
-        // `RunIds` (i.e. `OwnerOrchestrationAncestorStreamer` disabled, where
-        // the filter would otherwise watch only children). A no-op in the
-        // ancestor-stream path, which already covers self via `include_self`.
+        // Also watch `self_run_id` — a no-op on the ancestor-stream path
+        // (which covers self via `include_self`), but needed defensively
+        // for the no-self_run_id fallback where `RunIds` would otherwise
+        // watch only the children.
         self.ensure_self_run_id_watched(conversation_id, ctx);
         self.reevaluate_eligibility(conversation_id, ctx);
     }
@@ -676,7 +1239,11 @@ impl OrchestrationEventStreamer {
             entry
                 .consumers
                 .insert(consumer_id, orchestrator_placeholder_conv_id);
-            needs_seed = !entry.seeded && entry.sse_connection.is_none();
+            needs_seed =
+                !entry.seeded && !entry.seed_fetch_in_flight && entry.sse_connection.is_none();
+            if needs_seed {
+                entry.seed_fetch_in_flight = true;
+            }
         }
         // Hydrate the orchestrator placeholder's persisted cursor into the
         // per-orchestrator entry so a restart-from-disk picks up where the
@@ -782,49 +1349,45 @@ impl OrchestrationEventStreamer {
 
     // ---- Ancestor SSE consumer (viewer-mode driver wiring) -----------
 
-    /// One-shot `?ancestor_run_id=` REST fetch that seeds the per-
-    /// orchestrator entry's known-child set and SSE cursor. The ancestor
-    /// SSE opens automatically once the seed lands.
+    /// Seeds passive children from a complete traversal before opening the ancestor SSE.
     fn spawn_ancestor_seed_fetch(
         &mut self,
         parent_task_id: AmbientAgentTaskId,
         ctx: &mut ModelContext<Self>,
     ) {
         let ai_client = self.ai_client.clone();
-        let filter = TaskListFilter {
-            ancestor_run_id: Some(parent_task_id.to_string()),
-            ..TaskListFilter::default()
+        let generation = Uuid::new_v4();
+        let Some(entry) = self.viewer_mode_orchestrators.get_mut(&parent_task_id) else {
+            return;
         };
+        entry.seed_generation = Some(generation);
         ctx.spawn(
-            async move {
-                ai_client
-                    .list_ambient_agent_tasks(VIEWER_MODE_SEED_FETCH_LIMIT, filter)
-                    .await
-            },
+            async move { list_direct_children(ai_client.as_ref(), parent_task_id).await },
             move |me, result, ctx| {
-                me.finish_ancestor_seed_fetch(parent_task_id, result, ctx);
+                me.finish_ancestor_seed_fetch(parent_task_id, generation, result, ctx);
             },
         );
     }
 
-    /// Applies the cold-start REST seed: populates `known_children` from
-    /// the response, advances `event_cursor` to `max(server, local)`, marks
-    /// the entry seeded, and opens the ancestor SSE. Failures are logged
-    /// and retried at registration time (the SSE never opens on a failed
-    /// seed, so re-registering kicks the fetch off again).
+    /// Applies a complete passive seed without treating child acknowledgements as processed events.
     fn finish_ancestor_seed_fetch(
         &mut self,
         parent_task_id: AmbientAgentTaskId,
+        generation: Uuid,
         result: anyhow::Result<Vec<crate::ai::ambient_agents::task::AmbientAgentTask>>,
         ctx: &mut ModelContext<Self>,
     ) {
-        if !self.viewer_mode_orchestrators.contains_key(&parent_task_id) {
+        let Some(entry) = self.viewer_mode_orchestrators.get_mut(&parent_task_id) else {
             log::warn!(
                 "[orch-viewer-streamer] ancestor seed fetch completed but viewer-mode entry \
                  for parent_task_id={parent_task_id} is gone; dropping"
             );
             return;
         };
+        if entry.seed_generation != Some(generation) {
+            return;
+        }
+        entry.seed_fetch_in_flight = false;
         match result {
             Ok(tasks) => {
                 let tasks_received = tasks.len();
@@ -835,7 +1398,6 @@ impl OrchestrationEventStreamer {
                         return;
                     };
                     let local_cursor = entry.event_cursor;
-                    let mut seed = local_cursor;
                     for task in tasks {
                         if task.task_id == parent_task_id {
                             // The server endpoint may include the parent itself;
@@ -843,18 +1405,15 @@ impl OrchestrationEventStreamer {
                             continue;
                         }
                         let run_id = task.task_id.to_string();
-                        entry.known_children.insert(run_id.clone());
-                        seeded_run_ids.push(run_id);
-                        if let Some(seq) = task.last_event_sequence {
-                            seed = seed.max(seq);
+                        if entry.known_children.insert(run_id.clone()) {
+                            seeded_run_ids.push(run_id);
                         }
                     }
-                    entry.event_cursor = seed;
                     entry.seeded = true;
                     log::debug!(
                         "[orch-viewer-streamer] ancestor seed applied for parent_task_id={parent_task_id}: \
                          tasks_received={tasks_received} children_seeded={} known_children_total={} \
-                         seed_cursor={seed} local_cursor_before={local_cursor}",
+                         local_cursor={local_cursor}",
                         seeded_run_ids.len(),
                         entry.known_children.len(),
                     );
@@ -938,7 +1497,7 @@ impl OrchestrationEventStreamer {
                 if !is_current {
                     return;
                 }
-                me.drain_ancestor_events(parent_task_id, ctx);
+                me.drain_viewer_family_events(parent_task_id, ctx);
                 if let Err(err) = result {
                     log::warn!(
                         "Ancestor SSE driver exited for parent_task_id={parent_task_id} \
@@ -982,82 +1541,10 @@ impl OrchestrationEventStreamer {
                 if !is_current {
                     return;
                 }
-                me.drain_ancestor_events(parent_task_id, ctx);
+                me.drain_viewer_family_events(parent_task_id, ctx);
                 me.start_ancestor_sse_drain_timer(parent_task_id, generation, ctx);
             },
         );
-    }
-
-    /// Drains buffered ancestor SSE events, dispatches `ChildSpawned`/
-    /// `ChildStatusChanged` broadcasts, and advances the cursor.
-    /// `new_message` events are dropped — viewer-mode consumers only
-    /// surface lifecycle transitions.
-    fn drain_ancestor_events(
-        &mut self,
-        parent_task_id: AmbientAgentTaskId,
-        ctx: &mut ModelContext<Self>,
-    ) {
-        let mut events = Vec::new();
-        let mut cursor;
-        {
-            let Some(entry) = self.viewer_mode_orchestrators.get_mut(&parent_task_id) else {
-                return;
-            };
-            cursor = entry.event_cursor;
-            let Some(sse) = entry.sse_connection.as_mut() else {
-                return;
-            };
-            while let Ok(Some(item)) = sse.event_receiver.try_next() {
-                if item.event.sequence > cursor {
-                    events.push(item.event);
-                }
-            }
-        }
-        if events.is_empty() {
-            return;
-        }
-
-        for event in events {
-            // Drop `new_message` events: viewer-mode consumers only surface
-            // lifecycle transitions. We still advance the cursor so the
-            // SSE replay on reconnect doesn't re-deliver them.
-            cursor = cursor.max(event.sequence);
-            let Some(lifecycle_type) = lifecycle_event_type_from_wire(event.event_type.as_str())
-            else {
-                continue;
-            };
-            let run_id = event.run_id.clone();
-            // First observation of a child run_id under this parent: emit
-            // `ChildSpawned` exactly once before any status events. The
-            // cold-start seed populates `known_children` so already-known
-            // children replayed on reconnect do NOT generate a spawn event.
-            let is_new_child = self
-                .viewer_mode_orchestrators
-                .get_mut(&parent_task_id)
-                .is_some_and(|entry| entry.known_children.insert(run_id.clone()));
-            if is_new_child {
-                ctx.emit(OrchestrationEventStreamerEvent::ChildSpawned {
-                    parent_task_id,
-                    run_id: run_id.clone(),
-                });
-            }
-            let status = conversation_status_from_lifecycle_event_type(lifecycle_type);
-            ctx.emit(OrchestrationEventStreamerEvent::ChildStatusChanged {
-                parent_task_id,
-                run_id,
-                status,
-            });
-        }
-
-        // Persist the advanced cursor to every registered viewer placeholder.
-        // The local cursor advances even when all events were dropped (e.g.
-        // a batch of `new_message` events) so reconnect-replay stays cheap.
-        if let Some(entry) = self.viewer_mode_orchestrators.get_mut(&parent_task_id) {
-            entry.event_cursor = entry.event_cursor.max(cursor);
-        }
-        for placeholder_conv_id in self.viewer_mode_placeholders(parent_task_id) {
-            self.persist_event_cursor(placeholder_conv_id, cursor, ctx);
-        }
     }
 
     /// Tears down and re-opens the ancestor SSE with the current cursor.
@@ -1068,7 +1555,7 @@ impl OrchestrationEventStreamer {
         parent_task_id: AmbientAgentTaskId,
         ctx: &mut ModelContext<Self>,
     ) {
-        self.drain_ancestor_events(parent_task_id, ctx);
+        self.drain_viewer_family_events(parent_task_id, ctx);
         let cursor;
         {
             let Some(entry) = self.viewer_mode_orchestrators.get_mut(&parent_task_id) else {
@@ -1077,7 +1564,14 @@ impl OrchestrationEventStreamer {
             if let Some(connection) = entry.sse_connection.take() {
                 connection.abort_handle.abort();
             }
-            if entry.consumers.is_empty() || !entry.seeded {
+            if entry.consumers.is_empty() {
+                return;
+            }
+            if !entry.seeded {
+                if !entry.seed_fetch_in_flight {
+                    entry.seed_fetch_in_flight = true;
+                    self.spawn_ancestor_seed_fetch(parent_task_id, ctx);
+                }
                 return;
             }
             cursor = entry.event_cursor;
@@ -1162,16 +1656,22 @@ impl OrchestrationEventStreamer {
         ctx: &mut ModelContext<Self>,
     ) {
         if self
+            .local_child_restoration_status(conversation_id, ctx)
+            .is_some()
+        {
+            return;
+        }
+        if self
             .streams
             .get(&conversation_id)
-            .is_some_and(|stream| stream.harness.is_some())
+            .is_some_and(|stream| stream.harness.is_some() || stream.harness_fetch_in_flight)
         {
             return;
         }
         let Some(run_id) = self.self_run_id(conversation_id, ctx) else {
             return;
         };
-        let Ok(task_id) = run_id.parse::<crate::ai::ambient_agents::AmbientAgentTaskId>() else {
+        let Ok(task_id) = run_id.parse::<ai_types::AmbientAgentTaskId>() else {
             return;
         };
         let local_cursor = self
@@ -1179,10 +1679,17 @@ impl OrchestrationEventStreamer {
             .get(&conversation_id)
             .map(|stream| stream.event_cursor)
             .unwrap_or(0);
+        self.streams
+            .entry(conversation_id)
+            .or_default()
+            .harness_fetch_in_flight = true;
         let ai_client = self.ai_client.clone();
         ctx.spawn(
             async move { ai_client.get_ambient_agent_task(&task_id).await },
             move |me, result, ctx| {
+                if let Some(stream) = me.streams.get_mut(&conversation_id) {
+                    stream.harness_fetch_in_flight = false;
+                }
                 let task = match result {
                     Ok(task) => task,
                     Err(err) => {
@@ -1225,7 +1732,7 @@ impl OrchestrationEventStreamer {
             let Some(run_id) = conversation.run_id() else {
                 return false;
             };
-            (run_id, conversation.has_parent_agent())
+            (run_id, conversation.is_child_agent_conversation())
         };
 
         // Parent role: any watched run_id that isn't this conversation's
@@ -1246,64 +1753,159 @@ impl OrchestrationEventStreamer {
             .insert(run_id)
     }
 
+    /// Confirms delivery of every agent message (and, when session lifecycle events are enabled,
+    /// every lifecycle event) echoed in the exchange's output, so inputs injected outside the event
+    /// stream are not redelivered later.
     fn on_streaming_exchange_updated(
         &mut self,
         conversation_id: AIConversationId,
         exchange_id: AIAgentExchangeId,
         ctx: &mut ModelContext<Self>,
     ) {
-        // Snapshot pending IDs so the immutable borrow on `self.streams`
-        // doesn't collide with the history model lookup below.
-        let pending_ids: HashSet<String> = match self.streams.get(&conversation_id) {
-            Some(s) if !s.pending_message_ids.is_empty() => {
-                s.pending_message_ids.iter().cloned().collect()
-            }
-            _ => return,
-        };
-
         let Some(conversation) =
             BlocklistAIHistoryModel::as_ref(ctx).conversation(&conversation_id)
         else {
             return;
         };
+        // Only the recipient's own process confirms delivery, never a passive viewer.
+        if conversation.is_viewing_shared_session() || conversation.is_remote_child() {
+            return;
+        }
         let Some(exchange) = conversation.exchange_with_id(exchange_id) else {
             return;
         };
 
-        // Check if the exchange output contains any of the messages we're
-        // waiting to confirm.
-        let mut confirmed_ids = Vec::new();
+        let run_id = conversation.run_id().unwrap_or_default();
+        let use_batch_endpoint = self.server_api.uses_session_lifecycle_events(&run_id);
+
+        let mut observed_message_ids = Vec::new();
+        let mut observed_lifecycle_event_ids = Vec::new();
         if let Some(output) = exchange.output_status.output() {
             for msg in &output.get().messages {
-                if let AIAgentOutputMessageType::MessagesReceivedFromAgents { messages } =
-                    &msg.message
-                {
-                    for received in messages {
-                        if pending_ids.contains(received.message_id.as_str()) {
-                            confirmed_ids.push(received.message_id.clone());
-                        }
+                match &msg.message {
+                    AIAgentOutputMessageType::MessagesReceivedFromAgents { messages } => {
+                        observed_message_ids.extend(
+                            messages
+                                .iter()
+                                .filter(|received| !received.message_id.is_empty())
+                                .map(|received| received.message_id.clone()),
+                        );
                     }
+                    AIAgentOutputMessageType::EventsFromAgents { event_ids }
+                        if use_batch_endpoint =>
+                    {
+                        observed_lifecycle_event_ids
+                            .extend(event_ids.iter().filter(|id| !id.is_empty()).cloned());
+                    }
+                    AIAgentOutputMessageType::EventsFromAgents { .. }
+                    | AIAgentOutputMessageType::Text(_)
+                    | AIAgentOutputMessageType::Reasoning { .. }
+                    | AIAgentOutputMessageType::Summarization { .. }
+                    | AIAgentOutputMessageType::Subagent(_)
+                    | AIAgentOutputMessageType::Action(_)
+                    | AIAgentOutputMessageType::TodoOperation(_)
+                    | AIAgentOutputMessageType::WebSearch(_)
+                    | AIAgentOutputMessageType::WebFetch(_)
+                    | AIAgentOutputMessageType::CommentsAddressed { .. }
+                    | AIAgentOutputMessageType::DebugOutput { .. }
+                    | AIAgentOutputMessageType::ArtifactCreated(_)
+                    | AIAgentOutputMessageType::SkillInvoked(_) => {}
                 }
             }
         }
 
-        if confirmed_ids.is_empty() {
+        if use_batch_endpoint {
+            if observed_message_ids.is_empty() && observed_lifecycle_event_ids.is_empty() {
+                return;
+            }
+            let Ok(task_id) = run_id.parse::<AmbientAgentTaskId>() else {
+                log::warn!(
+                    "Cannot batch-confirm delivery for {conversation_id:?}: invalid run_id={run_id:?}"
+                );
+                return;
+            };
+            let (newly_confirmed_message_ids, newly_confirmed_lifecycle_event_ids) = {
+                let stream = self.streams.entry(conversation_id).or_default();
+                let new_messages: Vec<String> = observed_message_ids
+                    .into_iter()
+                    .filter(|id| stream.confirmed_message_ids.insert(id.clone()))
+                    .collect();
+                let new_events: Vec<String> = observed_lifecycle_event_ids
+                    .into_iter()
+                    .filter(|id| stream.confirmed_lifecycle_event_ids.insert(id.clone()))
+                    .collect();
+                (new_messages, new_events)
+            };
+            if newly_confirmed_message_ids.is_empty()
+                && newly_confirmed_lifecycle_event_ids.is_empty()
+            {
+                return;
+            }
+
+            let server_api = self.server_api.clone();
+            ctx.spawn(
+                async move {
+                    let result = server_api
+                        .mark_agent_inputs_delivered_for_task(
+                            &task_id,
+                            &newly_confirmed_message_ids,
+                            &newly_confirmed_lifecycle_event_ids,
+                        )
+                        .await;
+                    (
+                        result,
+                        newly_confirmed_message_ids,
+                        newly_confirmed_lifecycle_event_ids,
+                    )
+                },
+                move |me, (result, message_ids, lifecycle_event_ids), _| {
+                    if let Err(err) = result {
+                        log::warn!(
+                            "Failed to confirm delivery for {} agent message(s) and {} lifecycle event(s): {err:#}",
+                            message_ids.len(),
+                            lifecycle_event_ids.len(),
+                        );
+                        // Remove failed IDs so a subsequent exchange update retries confirmation.
+                        if let Some(stream) = me.streams.get_mut(&conversation_id) {
+                            for id in &message_ids {
+                                stream.confirmed_message_ids.remove(id);
+                            }
+                            for id in &lifecycle_event_ids {
+                                stream.confirmed_lifecycle_event_ids.remove(id);
+                            }
+                        }
+                    }
+                },
+            );
             return;
         }
 
-        // Remove confirmed messages from pending.
-        if let Some(stream) = self.streams.get_mut(&conversation_id) {
-            stream
-                .pending_message_ids
-                .retain(|id| !confirmed_ids.contains(id));
+        if observed_message_ids.is_empty() {
+            return;
         }
 
-        let hydrator =
-            self.message_hydrator_for_run_id(conversation.run_id().as_deref().unwrap_or_default());
+        let newly_confirmed_ids: Vec<String> = {
+            let confirmed = &mut self
+                .streams
+                .entry(conversation_id)
+                .or_default()
+                .confirmed_message_ids;
+            observed_message_ids
+                .into_iter()
+                .filter(|id| confirmed.insert(id.clone()))
+                .collect()
+        };
+        if newly_confirmed_ids.is_empty() {
+            return;
+        }
+
+        let hydrator = self.message_hydrator_for_run_id(&run_id);
         ctx.spawn(
             async move {
                 hydrator
-                    .mark_messages_delivered_best_effort(confirmed_ids.iter().map(String::as_str))
+                    .mark_messages_delivered_best_effort(
+                        newly_confirmed_ids.iter().map(String::as_str),
+                    )
                     .await
             },
             |_, failures, _| {
@@ -1373,6 +1975,10 @@ impl OrchestrationEventStreamer {
         ctx: &mut ModelContext<Self>,
     ) {
         for conv_id in conversation_ids {
+            if self.local_child_restoration_status(conv_id, ctx).is_some() {
+                self.reevaluate_eligibility(conv_id, ctx);
+                continue;
+            }
             let (run_id, cursor, is_remote_view) = {
                 let history = BlocklistAIHistoryModel::as_ref(ctx);
                 let Some(conversation) = history.conversation(&conv_id) else {
@@ -1412,8 +2018,7 @@ impl OrchestrationEventStreamer {
                 continue;
             };
 
-            let Ok(task_id) = run_id.parse::<crate::ai::ambient_agents::AmbientAgentTaskId>()
-            else {
+            let Ok(task_id) = run_id.parse::<ai_types::AmbientAgentTaskId>() else {
                 log::warn!("could not parse run_id {run_id:?} for {conv_id:?}");
                 self.reevaluate_eligibility(conv_id, ctx);
                 continue;
@@ -1429,7 +2034,7 @@ impl OrchestrationEventStreamer {
     fn spawn_restore_fetch(
         &mut self,
         conv_id: AIConversationId,
-        task_id: crate::ai::ambient_agents::AmbientAgentTaskId,
+        task_id: ai_types::AmbientAgentTaskId,
         sqlite_cursor: i64,
         ctx: &mut ModelContext<Self>,
     ) {
@@ -1453,11 +2058,14 @@ impl OrchestrationEventStreamer {
     fn finish_restore_fetch(
         &mut self,
         conv_id: AIConversationId,
-        task_id: crate::ai::ambient_agents::AmbientAgentTaskId,
+        task_id: ai_types::AmbientAgentTaskId,
         sqlite_cursor: i64,
         run_result: anyhow::Result<crate::ai::ambient_agents::task::AmbientAgentTask>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if self.local_child_restoration_status(conv_id, ctx).is_some() {
+            return;
+        }
         match run_result {
             Ok(task) => {
                 // If the conversation was removed while the fetch was
@@ -1493,7 +2101,9 @@ impl OrchestrationEventStreamer {
                         "Restore: get_agent_run failed for {conv_id:?}: {err:#}; will retry"
                     );
                 } else {
-                    log::warn!("Restore: get_agent_run hit permanent error for {conv_id:?}: {err:#}; retrying with slow backoff");
+                    log::warn!(
+                        "Restore: get_agent_run hit permanent error for {conv_id:?}: {err:#}; retrying with slow backoff"
+                    );
                 }
                 self.start_restore_fetch_retry_timer(conv_id, task_id, sqlite_cursor, &err, ctx);
             }
@@ -1508,7 +2118,7 @@ impl OrchestrationEventStreamer {
     fn start_restore_fetch_retry_timer(
         &mut self,
         conv_id: AIConversationId,
-        task_id: crate::ai::ambient_agents::AmbientAgentTaskId,
+        task_id: ai_types::AmbientAgentTaskId,
         sqlite_cursor: i64,
         err: &anyhow::Error,
         ctx: &mut ModelContext<Self>,
@@ -1610,6 +2220,21 @@ impl OrchestrationEventStreamer {
             .is_some_and(|c| c.is_viewing_shared_session() || c.is_remote_child())
     }
 
+    /// True iff this client authors `conversation_id`'s turns, so orchestration events can be
+    /// injected into it as a native MAA request. An external harness (e.g. an ACP agent) owns
+    /// its conversation's task tree client-side; the server has no task to attach injected
+    /// events to and wakes such runs itself, so nothing is queued for them here. Child
+    /// discovery, status tracking, and cursor advancement are unaffected.
+    fn owns_turn_lifecycle(
+        &self,
+        conversation_id: AIConversationId,
+        ctx: &warpui::AppContext,
+    ) -> bool {
+        BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .is_none_or(|conversation| conversation.driver().owns_turn_lifecycle())
+    }
+
     fn should_skip_sse_for_dormant_local_claude_child(
         &self,
         conversation_id: AIConversationId,
@@ -1639,6 +2264,12 @@ impl OrchestrationEventStreamer {
     /// conversation has a real role to consume events for. Passive views
     /// of agent runs hosted elsewhere are excluded regardless of state.
     fn is_eligible(&self, conversation_id: AIConversationId, ctx: &warpui::AppContext) -> bool {
+        if BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .is_some_and(|conversation| !conversation.is_local_child_execution_ready())
+        {
+            return false;
+        }
         if !self.has_active_consumer(conversation_id) {
             return false;
         }
@@ -1653,7 +2284,7 @@ impl OrchestrationEventStreamer {
         }
         let has_parent = BlocklistAIHistoryModel::as_ref(ctx)
             .conversation(&conversation_id)
-            .is_some_and(|c| c.has_parent_agent());
+            .is_some_and(|c| c.is_child_agent_conversation());
         has_parent || self.is_parent_agent_conversation(conversation_id, ctx)
     }
 
@@ -1690,22 +2321,29 @@ impl OrchestrationEventStreamer {
         conversation_id: AIConversationId,
         ctx: &warpui::AppContext,
     ) -> DesiredSseFilter {
-        let is_parent = self.is_parent_agent_conversation(conversation_id, ctx);
-        if is_parent && FeatureFlag::OwnerOrchestrationAncestorStreamer.is_enabled() {
-            if let Some(self_run_id) = self.self_run_id(conversation_id, ctx) {
-                return DesiredSseFilter::Filter(AgentEventFilter::AncestorRunId {
+        if self.is_parent_agent_conversation(conversation_id, ctx) {
+            // A parent always has self_run_id by the time it has children
+            // (the server must assign the parent a run before any child can
+            // be created). Return NoFilter defensively if it's absent so
+            // `on_server_token_assigned` re-evaluates when the token arrives.
+            return match self.self_run_id(conversation_id, ctx) {
+                Some(self_run_id) => DesiredSseFilter::Filter(AgentEventFilter::AncestorRunId {
                     ancestor_run_id: self_run_id,
                     include_self: true,
-                });
-            }
+                }),
+                None => {
+                    log::warn!(
+                        "Parent conversation {conversation_id:?} has watched children \
+                         but no self_run_id; deferring SSE until token arrives"
+                    );
+                    DesiredSseFilter::NoFilter
+                }
+            };
         }
 
         let run_ids = self.run_ids_for_sse(conversation_id);
         if run_ids.is_empty() {
             return DesiredSseFilter::NoFilter;
-        }
-        if is_parent && run_ids.len() > MAX_RUN_ID_STREAM_FILTER {
-            return DesiredSseFilter::UnsupportedRunIdCount(run_ids.len());
         }
         DesiredSseFilter::Filter(AgentEventFilter::RunIds(run_ids))
     }
@@ -1717,6 +2355,9 @@ impl OrchestrationEventStreamer {
         conversation_id: AIConversationId,
         ctx: &mut ModelContext<Self>,
     ) {
+        if self.reevaluate_local_child_restoration(conversation_id, ctx) {
+            return;
+        }
         let eligible = self.is_eligible(conversation_id, ctx);
         let connected = self
             .streams
@@ -1869,15 +2510,15 @@ impl OrchestrationEventStreamer {
     }
 
     fn teardown_dormant_claude_wake_listener(&mut self, conversation_id: AIConversationId) {
-        if let Some(stream) = self.streams.get_mut(&conversation_id) {
-            if let Some(connection) = stream.wake_connection.take() {
-                log::info!(
-                    "Tearing down dormant Claude wake listener for {conversation_id:?} \
+        if let Some(stream) = self.streams.get_mut(&conversation_id)
+            && let Some(connection) = stream.wake_connection.take()
+        {
+            log::info!(
+                "Tearing down dormant Claude wake listener for {conversation_id:?} \
                      (gen={})",
-                    connection.generation
-                );
-                connection.task.abort();
-            }
+                connection.generation
+            );
+            connection.task.abort();
         }
     }
 
@@ -1891,15 +2532,6 @@ impl OrchestrationEventStreamer {
         let filter = match self.desired_sse_filter(conversation_id, ctx) {
             DesiredSseFilter::Filter(filter) => filter,
             DesiredSseFilter::NoFilter => return,
-            DesiredSseFilter::UnsupportedRunIdCount(count) => {
-                log::error!(
-                    "Owner-side SSE delivery blocked for {conversation_id:?}: {count} watched \
-                     run IDs exceed the {MAX_RUN_ID_STREAM_FILTER} explicit-run-id limit and \
-                     parent-family ancestor streaming is disabled; enable \
-                     OwnerOrchestrationAncestorStreamer to deliver events for large orchestrators"
-                );
-                return;
-            }
         };
 
         let cursor = self
@@ -1925,6 +2557,8 @@ impl OrchestrationEventStreamer {
         let config = AgentEventDriverConfig::retry_forever(filter.clone(), cursor);
         let source = ServerApiAgentEventSource::new(server_api);
         let hydrator = self.message_hydrator_for_run_id(&self_run_id);
+        let hydrate_new_messages = self.owns_turn_lifecycle(conversation_id, ctx)
+            && !self.server_api.uses_session_agent_messages(&self_run_id);
 
         let handle = ctx.spawn(
             async move {
@@ -1932,7 +2566,7 @@ impl OrchestrationEventStreamer {
                     tx,
                     self_run_id,
                     hydrator,
-                    hydrate_new_messages: true,
+                    hydrate_new_messages,
                 };
                 run_agent_event_driver(source, config, &mut consumer).await
             },
@@ -1946,7 +2580,7 @@ impl OrchestrationEventStreamer {
                     return;
                 }
 
-                me.drain_sse_events(conversation_id, ctx);
+                me.drain_owner_family_events(conversation_id, ctx);
 
                 if let Err(err) = result {
                     log::warn!(
@@ -1991,7 +2625,6 @@ impl OrchestrationEventStreamer {
             }
             // Nothing watchable tears down through the eligibility predicate.
             DesiredSseFilter::NoFilter => false,
-            DesiredSseFilter::UnsupportedRunIdCount(_) => true,
         }
     }
 
@@ -2016,7 +2649,7 @@ impl OrchestrationEventStreamer {
                 if !is_current {
                     return;
                 }
-                me.drain_sse_events(conversation_id, ctx);
+                me.drain_owner_family_events(conversation_id, ctx);
                 me.start_sse_drain_timer(conversation_id, generation, ctx);
             },
         );
@@ -2101,21 +2734,41 @@ impl OrchestrationEventStreamer {
                 );
             }
         }
-        // Track message IDs for server-side mark_delivered calls.
-        let message_ids: Vec<String> = messages
-            .iter()
-            .map(|message| message.message_id.clone())
-            .collect();
-        if !message_ids.is_empty() {
-            self.streams
-                .entry(conversation_id)
-                .or_default()
-                .pending_message_ids
-                .extend(message_ids);
+        // The owner-side event service delivers lifecycle notifications to the
+        // orchestrator conversation, but passive remote-child views do not run
+        // their own SSE stream. Broadcast the same canonical status mapping so
+        // frontends retaining those views can project the child's lifecycle.
+        for event in &events {
+            if event.run_id == self_run_id {
+                continue;
+            }
+            let Some(lifecycle_type) = event.kind.lifecycle_type() else {
+                continue;
+            };
+            let status = conversation_status_from_lifecycle_event_type(lifecycle_type);
+            ctx.emit(OrchestrationEventStreamerEvent::WatchedRunStatusChanged {
+                owner_conversation_id: conversation_id,
+                run_id: event.run_id.clone(),
+                status,
+            });
         }
 
-        let lifecycle_events = convert_lifecycle_events(&events, self_run_id);
+        let lifecycle_events = if self.server_api.uses_session_lifecycle_events(self_run_id) {
+            Vec::new()
+        } else {
+            convert_lifecycle_events(&events, self_run_id)
+        };
         if messages.is_empty() && lifecycle_events.is_empty() {
+            return;
+        }
+        if !self.owns_turn_lifecycle(conversation_id, ctx) {
+            log::info!(
+                "[orch-external-harness] Not queueing {} message(s) and {} lifecycle event(s) \
+                 for conversation {conversation_id:?}: an external harness drives its turns, \
+                 so they cannot be injected into Warp's agent loop",
+                messages.len(),
+                lifecycle_events.len()
+            );
             return;
         }
 
@@ -2130,11 +2783,11 @@ impl OrchestrationEventStreamer {
     fn reconnect_sse(&mut self, conversation_id: AIConversationId, ctx: &mut ModelContext<Self>) {
         // Drain buffered events before dropping the channel so we don't
         // discard already-fetched message bodies.
-        self.drain_sse_events(conversation_id, ctx);
-        if let Some(stream) = self.streams.get_mut(&conversation_id) {
-            if let Some(connection) = stream.sse_connection.take() {
-                connection.abort_handle.abort();
-            }
+        self.drain_owner_family_events(conversation_id, ctx);
+        if let Some(stream) = self.streams.get_mut(&conversation_id)
+            && let Some(connection) = stream.sse_connection.take()
+        {
+            connection.abort_handle.abort();
         }
 
         if self.is_eligible(conversation_id, ctx) {
@@ -2147,12 +2800,12 @@ impl OrchestrationEventStreamer {
     /// external state and are pruned through their own paths.
     fn teardown_sse(&mut self, conversation_id: AIConversationId, ctx: &mut ModelContext<Self>) {
         // Drain anything buffered so we don't lose hydrated messages.
-        self.drain_sse_events(conversation_id, ctx);
-        if let Some(stream) = self.streams.get_mut(&conversation_id) {
-            if let Some(connection) = stream.sse_connection.take() {
-                log::info!("Tearing down SSE for {conversation_id:?} (no longer eligible)");
-                connection.abort_handle.abort();
-            }
+        self.drain_owner_family_events(conversation_id, ctx);
+        if let Some(stream) = self.streams.get_mut(&conversation_id)
+            && let Some(connection) = stream.sse_connection.take()
+        {
+            log::info!("Tearing down SSE for {conversation_id:?} (no longer eligible)");
+            connection.abort_handle.abort();
         }
     }
 }
@@ -2206,7 +2859,9 @@ fn agent_event_filters_equivalent(a: &AgentEventFilter, b: &AgentEventFilter) ->
     }
 }
 
-fn agent_task_harness(task: &crate::ai::ambient_agents::task::AmbientAgentTask) -> Option<Harness> {
+pub(crate) fn agent_task_harness(
+    task: &crate::ai::ambient_agents::task::AmbientAgentTask,
+) -> Option<Harness> {
     task.agent_config_snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.harness.as_ref())
@@ -2253,7 +2908,8 @@ pub(super) fn conversation_status_from_lifecycle_event_type(
         // → `InProgress` rule.
         api::LifecycleEventType::InProgress
         | api::LifecycleEventType::Started
-        | api::LifecycleEventType::Restarted => ConversationStatus::InProgress,
+        | api::LifecycleEventType::Restarted
+        | api::LifecycleEventType::Waiting => ConversationStatus::InProgress,
         // Terminals.
         api::LifecycleEventType::Succeeded | api::LifecycleEventType::Idle => {
             ConversationStatus::Success
@@ -2273,58 +2929,56 @@ pub(super) fn conversation_status_from_lifecycle_event_type(
     }
 }
 
-/// Maps a wire `event_type` string from the server's `AgentRunEvent`
-/// payload onto the corresponding [`api::LifecycleEventType`]. Returns
-/// `None` for `new_message` (a message event, handled separately) and for
-/// unrecognised event types (forward-compat).
-///
-/// Shared by [`OrchestrationEventStreamer::drain_ancestor_events`] (which
-/// dispatches events to viewer-mode subscribers) and
-/// [`convert_lifecycle_events`] (which builds owner-side
-/// `PendingEventDetail::Lifecycle` items). Keeping the wire-string table
-/// in one place ensures both paths agree on which legacy variants are
-/// recognised.
-fn lifecycle_event_type_from_wire(event_type: &str) -> Option<api::LifecycleEventType> {
-    match event_type {
-        // New canonical event types aligned with task states.
-        "run_in_progress" => Some(api::LifecycleEventType::InProgress),
-        "run_succeeded" => Some(api::LifecycleEventType::Succeeded),
-        "run_failed" => Some(api::LifecycleEventType::Failed),
-        // Legacy event types mapped to new variants for backward compat.
-        #[allow(deprecated)]
-        "run_started" => Some(api::LifecycleEventType::InProgress),
-        #[allow(deprecated)]
-        "run_idle" => Some(api::LifecycleEventType::Succeeded),
-        #[allow(deprecated)]
-        "run_restarted" => Some(api::LifecycleEventType::InProgress),
-        "run_errored" => Some(api::LifecycleEventType::Errored),
-        "run_cancelled" => Some(api::LifecycleEventType::Cancelled),
-        "run_blocked" => Some(api::LifecycleEventType::Blocked),
-        _ => None,
-    }
-}
-
 fn convert_lifecycle_events(events: &[AgentRunEvent], self_run_id: &str) -> Vec<api::AgentEvent> {
     events
         .iter()
-        .filter(|e| e.event_type != "new_message" && e.run_id != self_run_id)
         .filter_map(|event| {
-            let lifecycle_type = lifecycle_event_type_from_wire(event.event_type.as_str())?;
+            // Protocol senders identify the actor, whereas run events belong to the notified run.
+            let sender_run_id = if event.kind == AgentRunEventKind::WaitedOn {
+                event.waited_on_by(self_run_id)?
+            } else {
+                if event.run_id == self_run_id {
+                    return None;
+                }
+                &event.run_id
+            };
+            let lifecycle_type = event.kind.lifecycle_type()?;
             let timestamp = parse_occurred_at(&event.occurred_at);
-            // TODO: Parse richer detail payloads (reason, error_message) from
-            // the server event log once the schema supports them.
-            let detail = match lifecycle_type {
-                api::LifecycleEventType::Errored => LifecycleEventDetailPayload {
-                    stage: Some(LifecycleEventDetailStage::Runtime),
-                    reason: event.ref_id.clone(),
+            let detail = match &event.kind {
+                AgentRunEventKind::Failed {
+                    reason,
+                    error_message,
+                }
+                | AgentRunEventKind::Errored {
+                    reason,
+                    error_message,
+                } => LifecycleEventDetailPayload {
+                    reason: reason.clone(),
+                    error_message: error_message.clone(),
                     ..Default::default()
                 },
-                _ => LifecycleEventDetailPayload::default(),
+                AgentRunEventKind::Blocked { blocked_action } => LifecycleEventDetailPayload {
+                    blocked_action: blocked_action.clone(),
+                    ..Default::default()
+                },
+                AgentRunEventKind::Cancelled { reason } => LifecycleEventDetailPayload {
+                    reason: reason.clone(),
+                    ..Default::default()
+                },
+                AgentRunEventKind::InProgress
+                | AgentRunEventKind::Succeeded
+                | AgentRunEventKind::LegacyStarted
+                | AgentRunEventKind::LegacyIdle
+                | AgentRunEventKind::LegacyRestarted
+                | AgentRunEventKind::NewMessage
+                | AgentRunEventKind::ChildAgentStarted
+                | AgentRunEventKind::RunSessionLinked
+                | AgentRunEventKind::WaitedOn
+                | AgentRunEventKind::Unknown => LifecycleEventDetailPayload::default(),
             };
-            let event_id = Uuid::new_v4().to_string();
             Some(build_lifecycle_event(
-                event_id,
-                event.run_id.clone(),
+                Uuid::new_v4().to_string(),
+                sender_run_id.to_string(),
                 lifecycle_type,
                 timestamp,
                 &detail,

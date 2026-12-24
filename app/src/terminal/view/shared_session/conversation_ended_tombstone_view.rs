@@ -1,8 +1,12 @@
 use std::path::Path;
 
+use ai_types::{AIConversationId, AmbientAgentTaskId};
+use cloud_objects::ids::SyncId;
 use warp_core::paths::home_relative_path;
 use warp_core::send_telemetry_from_ctx;
+use warp_core::ui::appearance::Appearance;
 use warp_core::ui::icons::Icon;
+use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{AnsiColorIdentifier, Fill};
 use warpui::elements::{
     Border, ChildView, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Empty,
@@ -15,19 +19,14 @@ use warpui::{
 };
 
 use super::cloud_conversation_continuation::TombstoneCta;
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent_management::telemetry::{AgentManagementTelemetryEvent, ArtifactType};
 use crate::ai::ambient_agents::{
-    conversation_output_status_from_conversation, AmbientAgentTask, AmbientAgentTaskId,
-    AmbientConversationStatus,
+    AmbientAgentTask, AmbientConversationStatus, conversation_output_status_from_conversation,
 };
 use crate::ai::artifacts::{Artifact, ArtifactButtonsRow, ArtifactButtonsRowEvent};
-use crate::ai::blocklist::{format_credits, BlocklistAIHistoryModel};
-use crate::appearance::Appearance;
-use crate::server::ids::SyncId;
+use crate::ai::blocklist::{BlocklistAIHistoryModel, format_credits};
 use crate::server::server_api::ServerApiProvider;
 use crate::settings::ai::{AISettings, AISettingsChangedEvent};
-use crate::ui_components::blended_colors;
 use crate::util::time_format::human_readable_precise_duration;
 use crate::view_components::action_button::{ActionButton, PrimaryTheme};
 use crate::workspace::WorkspaceAction;
@@ -348,7 +347,7 @@ impl ConversationEndedTombstoneView {
                 appearance.overline_font_family(),
                 appearance.monospace_font_size(),
             )
-            .with_color(blended_colors::text_main(theme, theme.background()))
+            .with_color(internal_colors::text_main(theme, theme.background()))
             .with_style(Properties::default().weight(Weight::Bold))
             .finish();
         }
@@ -389,7 +388,7 @@ impl ConversationEndedTombstoneView {
                         appearance.overline_font_family(),
                         appearance.monospace_font_size(),
                     )
-                    .with_color(blended_colors::text_main(theme, theme.background()))
+                    .with_color(internal_colors::text_main(theme, theme.background()))
                     .with_style(Properties::default().weight(Weight::Bold))
                     .soft_wrap(true)
                     .finish(),
@@ -408,7 +407,7 @@ impl ConversationEndedTombstoneView {
                 appearance.overline_font_family(),
                 appearance.monospace_font_size(),
             )
-            .with_color(blended_colors::text_main(theme, theme.background()))
+            .with_color(internal_colors::text_main(theme, theme.background()))
             .soft_wrap(true)
             .finish(),
         )
@@ -450,7 +449,7 @@ impl ConversationEndedTombstoneView {
             appearance.overline_font_family(),
             appearance.monospace_font_size(),
         )
-        .with_color(blended_colors::text_sub(theme, theme.background()))
+        .with_color(internal_colors::text_sub(theme, theme.background()))
         .soft_wrap(true)
         .finish()
     }
@@ -490,28 +489,27 @@ impl ConversationEndedTombstoneView {
         let mut has_button = false;
 
         let is_any_ai_enabled = AISettings::as_ref(app).is_any_ai_enabled(app);
-        if is_any_ai_enabled {
-            if let Some(continue_in_cloud_button) = &self.continue_in_cloud_button {
-                row.add_child(ChildView::new(continue_in_cloud_button).finish());
+        if is_any_ai_enabled && let Some(continue_in_cloud_button) = &self.continue_in_cloud_button
+        {
+            row.add_child(ChildView::new(continue_in_cloud_button).finish());
+            has_button = true;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if let Some(continue_locally_button) = &self.continue_locally_button {
+                row.add_child(ChildView::new(continue_locally_button).finish());
                 has_button = true;
-            }
-            #[cfg(not(target_family = "wasm"))]
-            {
-                if let Some(continue_locally_button) = &self.continue_locally_button {
-                    row.add_child(ChildView::new(continue_locally_button).finish());
-                    has_button = true;
-                }
             }
         }
 
         #[cfg(target_family = "wasm")]
         {
             // Don't show on mobile devices - they can't use the desktop app
-            if !warpui::platform::wasm::is_mobile_device() {
-                if let Some(ref open_in_warp_button) = self.open_in_warp_button {
-                    row.add_child(ChildView::new(open_in_warp_button).finish());
-                    has_button = true;
-                }
+            if !warpui::platform::wasm::is_mobile_device()
+                && let Some(ref open_in_warp_button) = self.open_in_warp_button
+            {
+                row.add_child(ChildView::new(open_in_warp_button).finish());
+                has_button = true;
             }
         }
 
@@ -665,13 +663,16 @@ impl TypedActionView for ConversationEndedTombstoneView {
                         if let Ok(url) = url::Url::parse(&url_string) {
                             ctx.dispatch_typed_action(&WorkspaceAction::OpenLinkOnDesktop(url));
                         } else {
-                            log::error!("Failed to parse conversation URL: {}", url_string);
+                            warp_errors::report_error!(
+                                "Failed to parse conversation URL",
+                                extra: { "url" => %url_string }
+                            );
                         }
                     } else {
                         log::warn!("No server conversation token available for conversation");
                     }
                 } else {
-                    log::error!("Conversation not found in history model");
+                    warp_errors::report_error!("Conversation not found in history model");
                 }
             }
         }

@@ -1,20 +1,19 @@
 mod helper;
 mod model_impl;
 
-use chrono::TimeDelta;
+use ai::llm_id::LLMId;
+use ai_types::{AIConversationId, PassiveSuggestionTriggerType};
+use chrono::{DateTime, Local, TimeDelta};
 pub use helper::AIBlockModelHelper;
 pub use model_impl::*;
 use session_sharing_protocol::common::ParticipantId;
-use warp_core::features::FeatureFlag;
+use warp_features::FeatureFlag;
 use warpui::{AppContext, ViewContext};
 
-use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::agent::{
     AIAgentExchangeId, AIAgentInput, AIAgentOutput, CancellationReason, PassiveSuggestionTrigger,
-    PassiveSuggestionTriggerType, RenderableAIError, ServerOutputId, Shared,
+    RenderableAIError, ServerOutputId, Shared,
 };
-use crate::ai::llms::LLMId;
-
 #[derive(Debug, Clone, Copy)]
 pub enum PassiveRequestType {
     UnitTestSuggestion,
@@ -182,6 +181,9 @@ pub trait AIBlockModel {
     fn time_since_request_start(&self, _app: &AppContext) -> Option<TimeDelta> {
         None
     }
+    fn query_sent_at(&self, _app: &AppContext) -> Option<DateTime<Local>> {
+        None
+    }
 
     /// Returns the [`LLMId`] for the base model used to generate output in this block.
     fn base_model<'a>(&'a self, app: &'a AppContext) -> Option<&'a LLMId>;
@@ -218,22 +220,27 @@ pub trait AIBlockModel {
 
 #[cfg(any(test, feature = "integration_tests"))]
 pub mod testing {
+    use ai::llm_id::LLMId;
+    use ai_types::{AIConversationId, PassiveSuggestionTriggerType};
     use warpui::{AppContext, ViewContext};
 
     use super::{AIBlockModel, AIBlockOutputStatus, OutputStatusUpdateCallback};
-    use crate::ai::agent::conversation::AIConversationId;
-    use crate::ai::agent::{AIAgentInput, AIAgentOutput, ServerOutputId, Shared};
-    use crate::ai::blocklist::model::{
-        AIRequestType, PassiveRequestType, PassiveSuggestionTriggerType,
+    use crate::ai::agent::{
+        AIAgentInput, AIAgentOutput, CancellationReason, ServerOutputId, Shared,
     };
     use crate::ai::blocklist::AIBlock;
-    use crate::ai::llms::LLMId;
+    use crate::ai::blocklist::model::{AIRequestType, PassiveRequestType};
+    /// The output shape a [`FakeAIBlockModel`] reports, mirroring the streaming,
+    /// successful, and cancelled states of a live block.
+    enum FakeOutput {
+        Streaming,
+        Complete(Shared<AIAgentOutput>),
+        Cancelled(Shared<AIAgentOutput>),
+    }
 
     pub struct FakeAIBlockModel {
         input: Vec<AIAgentInput>,
-        /// `None` models a block that is still streaming output, so its status
-        /// stays [`AIBlockOutputStatus::Pending`].
-        output: Option<Shared<AIAgentOutput>>,
+        output: FakeOutput,
         model_id: LLMId,
     }
 
@@ -241,7 +248,7 @@ pub mod testing {
         pub fn new(input: Vec<AIAgentInput>, output: AIAgentOutput) -> Self {
             Self {
                 input,
-                output: Some(Shared::new(output)),
+                output: FakeOutput::Complete(Shared::new(output)),
                 model_id: "fake-llm".to_owned().into(),
             }
         }
@@ -251,7 +258,17 @@ pub mod testing {
         pub fn new_streaming(input: Vec<AIAgentInput>) -> Self {
             Self {
                 input,
-                output: None,
+                output: FakeOutput::Streaming,
+                model_id: "fake-llm".to_owned().into(),
+            }
+        }
+
+        /// Builds a fake model for a block whose stream was cancelled by the
+        /// user partway through, keeping `output` as the partial output.
+        pub fn new_cancelled(input: Vec<AIAgentInput>, output: AIAgentOutput) -> Self {
+            Self {
+                input,
+                output: FakeOutput::Cancelled(Shared::new(output)),
                 model_id: "fake-llm".to_owned().into(),
             }
         }
@@ -262,10 +279,14 @@ pub mod testing {
 
         fn status(&self, _app: &AppContext) -> AIBlockOutputStatus {
             match &self.output {
-                Some(output) => AIBlockOutputStatus::Complete {
+                FakeOutput::Streaming => AIBlockOutputStatus::Pending,
+                FakeOutput::Complete(output) => AIBlockOutputStatus::Complete {
                     output: output.clone(),
                 },
-                None => AIBlockOutputStatus::Pending,
+                FakeOutput::Cancelled(output) => AIBlockOutputStatus::Cancelled {
+                    partial_output: Some(output.clone()),
+                    reason: CancellationReason::ManuallyCancelled,
+                },
             }
         }
 

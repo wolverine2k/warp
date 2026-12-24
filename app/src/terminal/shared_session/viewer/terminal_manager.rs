@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use ai_types::{AIConversationId, AmbientAgentTaskId};
 use async_broadcast::InactiveReceiver;
 use parking_lot::FairMutex;
 use pathfinder_geometry::vector::Vector2F;
@@ -13,6 +14,12 @@ use session_sharing_protocol::common::{
 use session_sharing_protocol::sharer::SessionSourceType;
 use session_sharing_protocol::viewer::SessionEndedReason;
 use settings::Setting as _;
+use warp_errors::report_error;
+use warp_features::FeatureFlag;
+use warp_terminal::event_listener::ChannelEventListener;
+use warp_terminal::model::secrets::ObfuscateSecrets;
+#[cfg(target_family = "wasm")]
+use warp_web_event_bus::{WarpEvent, emit_event};
 use warpui::{
     AppContext, ModelContext, ModelHandle, SingletonEntity, ViewContext, ViewHandle,
     WeakViewHandle, WindowId,
@@ -20,14 +27,14 @@ use warpui::{
 
 use super::event_loop::SharedSessionInitialLoadMode;
 use super::network::{
-    agent_prompt_failure_reason_string, command_execution_failure_reason_string,
-    control_action_failure_reason_string, session_ended_reason_string,
-    viewer_removed_reason_string, write_to_pty_failure_reason_string, Network, NetworkEvent,
+    FailedToJoinReason, Network, NetworkEvent, agent_prompt_failure_reason_string,
+    command_execution_failure_reason_string, control_action_failure_reason_string,
+    session_ended_reason_string, viewer_removed_reason_string, write_to_pty_failure_reason_string,
 };
 use super::orchestration_viewer_model::OrchestrationViewerModel;
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::agent::conversation::ConversationStatus;
-use crate::ai::ambient_agents::AmbientAgentTaskId;
+use crate::ai::agent_conversations_model::AgentConversationsModel;
 use crate::ai::blocklist::agent_view::{AgentViewController, AgentViewControllerEvent};
 use crate::ai::blocklist::orchestration_event_streamer::OrchestrationEventStreamer;
 use crate::ai::blocklist::{
@@ -37,35 +44,33 @@ use crate::ai::blocklist::{
 use crate::ai::llms::{LLMPreferences, LLMPreferencesEvent};
 use crate::context_chips::prompt_snapshot::PromptSnapshot;
 use crate::context_chips::prompt_type::PromptType;
-use crate::features::FeatureFlag;
 use crate::network::{NetworkStatus, NetworkStatusEvent, NetworkStatusKind};
-use crate::pane_group::pane::DetachType;
 use crate::pane_group::TerminalViewResources;
-use crate::settings::{DebugSettings, InputModeSettings, WarpPromptSeparator};
+use crate::pane_group::pane::DetachType;
+use crate::settings::{InputModeSettings, WarpPromptSeparator};
 use crate::terminal::cli_agent_sessions::{
     CLIAgentInputState, CLIAgentSessionsModel, CLIAgentSessionsModelEvent,
 };
-use crate::terminal::event_listener::ChannelEventListener;
 use crate::terminal::input::CommandExecutionSource;
 use crate::terminal::model::session::Sessions;
-use crate::terminal::model::ObfuscateSecrets;
 use crate::terminal::model_events::ModelEventDispatcher;
 use crate::terminal::session_settings::SessionSettings;
+use crate::terminal::shared_session::SharedSessionStatus;
 use crate::terminal::shared_session::manager::Manager;
 use crate::terminal::shared_session::permissions_manager::SessionPermissionsManager;
 use crate::terminal::shared_session::shared_handlers::{
-    apply_auto_approve_agent_actions_update, apply_cli_agent_state_update, apply_input_mode_update,
-    apply_selected_agent_model_update, apply_selected_conversation_update,
-    build_selected_conversation_update, ActiveRemoteUpdate, RemoteUpdateGuard,
+    ActiveRemoteUpdate, RemoteUpdateGuard, apply_auto_approve_agent_actions_update,
+    apply_cli_agent_state_update, apply_input_mode_update, apply_selected_agent_model_update,
+    apply_selected_conversation_update, build_selected_conversation_update,
 };
-use crate::terminal::shared_session::SharedSessionStatus;
-use crate::terminal::terminal_manager::{compute_block_size, terminal_colors_list};
-use crate::terminal::view::ambient_agent::is_cloud_agent_pre_first_exchange;
+use crate::terminal::terminal_manager::{BlockSpacing, compute_block_size, terminal_colors_list};
 use crate::terminal::view::ExecuteCommandEvent;
+use crate::terminal::view::ambient_agent::is_cloud_agent_pre_first_exchange;
 use crate::terminal::{
-    Event as TerminalViewEvent, TerminalModel, TerminalView, PTY_READS_BROADCAST_CHANNEL_SIZE,
+    Event as TerminalViewEvent, PTY_READS_BROADCAST_CHANNEL_SIZE, TerminalModel, TerminalView,
 };
 use crate::view_components::ToastFlavor;
+use crate::workspaces::user_workspaces::{ResolvedTeamScope, UserWorkspaces};
 
 enum NetworkState {
     /// No viewer network is attached yet; deferred cloud-mode viewers start here until the
@@ -109,7 +114,12 @@ pub struct TerminalManager {
     /// duplicated REST traffic and grandchild double-registration via the
     /// transitive `ancestor_run_id` filter.
     enable_orchestration_polling: bool,
+    /// Dedicated orchestration child viewers recover missing or inaccessible
+    /// live sessions through their pane group instead of the generic join
+    /// failure UI.
+    orchestration_child_conversation_id: Option<AIConversationId>,
 }
+
 pub struct TerminalManagerInit {
     pub(crate) manager: TerminalManager,
     pub(crate) view: ViewHandle<TerminalView>,
@@ -137,6 +147,42 @@ impl TerminalManager {
             update,
             ctx,
         );
+    }
+
+    /// Creates the live-session viewer for an orchestration child pane, with
+    /// both ambient-agent controls and the `FailedToJoin` recovery routing
+    /// that a known child conversation enables. Callers are responsible for
+    /// wiring ambient session events after construction.
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new_for_ambient_orchestration_child(
+        session_id: SessionId,
+        conversation_id: AIConversationId,
+        resources: TerminalViewResources,
+        initial_size: Vector2F,
+        window_id: WindowId,
+        ctx: &mut AppContext,
+    ) -> TerminalManagerInit {
+        let TerminalManagerInit {
+            manager: mut terminal_manager,
+            view: terminal_view,
+        } = Self::new_internal(
+            resources,
+            initial_size,
+            window_id,
+            false,
+            true,
+            Some(conversation_id),
+            ctx,
+        );
+        terminal_manager.connect_session(
+            session_id,
+            SharedSessionInitialLoadMode::ReplaceFromSessionScrollback,
+            ctx,
+        );
+        TerminalManagerInit {
+            manager: terminal_manager,
+            view: terminal_view,
+        }
     }
 
     fn current_network(
@@ -203,7 +249,8 @@ impl TerminalManager {
         initial_size: Vector2F,
         window_id: WindowId,
         enable_orchestration_polling: bool,
-        is_cloud_mode: bool,
+        is_ambient_agent: bool,
+        orchestration_child_conversation_id: Option<AIConversationId>,
         ctx: &mut AppContext,
     ) -> TerminalManagerInit {
         // Create all the necessary channels we need for communication.
@@ -220,7 +267,8 @@ impl TerminalManager {
 
         let channel_event_proxy = ChannelEventListener::new(wakeups_tx, events_tx, pty_reads_tx);
 
-        let show_memory_stats = DebugSettings::as_ref(ctx).should_show_memory_stats();
+        let block_spacing = BlockSpacing::for_gui(ctx);
+        let show_memory_stats = block_spacing.show_memory_stats;
 
         // TODO: we have to figure out what prompt the viewer will see.
         // For now, just respect the viewer's settings.
@@ -229,9 +277,9 @@ impl TerminalManager {
         let is_inverted = input_mode.is_inverted_blocklist();
 
         // TODO: use the sharer's size.
-        let sizes = compute_block_size(initial_size, ctx);
+        let sizes = compute_block_size(initial_size, &block_spacing, ctx);
 
-        let model = if is_cloud_mode {
+        let model = if is_ambient_agent {
             TerminalModel::new_for_cloud_mode_shared_session_viewer(
                 sizes,
                 terminal_colors_list(ctx),
@@ -288,7 +336,7 @@ impl TerminalManager {
                 None, // initial_input_config - not used for viewer
                 None, // no conversation restoration for shared session viewer
                 Some(inactive_pty_reads_rx.clone()),
-                is_cloud_mode,
+                is_ambient_agent,
                 ctx,
             )
         });
@@ -321,6 +369,7 @@ impl TerminalManager {
             outbound_handlers_registered: false,
             orchestration_viewer_model: Arc::new(FairMutex::new(None)),
             enable_orchestration_polling,
+            orchestration_child_conversation_id,
         };
         TerminalManagerInit {
             manager,
@@ -331,12 +380,13 @@ impl TerminalManager {
     /// Create a new terminal manager for viewing a shared session. See
     /// [`Self::enable_orchestration_polling`] for the meaning of the flag.
     ///
-    /// `is_cloud_mode` controls whether the resulting `TerminalView` is
-    /// constructed with an `ambient_agent_view_model`. This must be `true` for
-    /// shared-session viewers that represent the local pane of a cloud
-    /// orchestration parent agent, so the snapshot/restore path can emit a
-    /// `LeafContents::AmbientAgent` rather than falling through to an empty
-    /// terminal pane.
+    /// `is_ambient_agent` controls whether the resulting `TerminalView` is
+    /// constructed with an `ambient_agent_view_model` up front. Pass `true` when
+    /// the pane is known to be an ambient (cloud) run at construction time
+    /// (compose panes, restore, and attach-to-running). Shared-session viewers
+    /// that only discover the session is ambient at `JoinedSuccessfully` (e.g. a
+    /// raw `shared_session` link) pass `false` and get the model created lazily
+    /// then via `TerminalView::begin_viewing_ambient_session`.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
         session_id: SessionId,
@@ -344,7 +394,7 @@ impl TerminalManager {
         initial_size: Vector2F,
         window_id: WindowId,
         enable_orchestration_polling: bool,
-        is_cloud_mode: bool,
+        is_ambient_agent: bool,
         ctx: &mut AppContext,
     ) -> TerminalManagerInit {
         let TerminalManagerInit {
@@ -355,7 +405,8 @@ impl TerminalManager {
             initial_size,
             window_id,
             enable_orchestration_polling,
-            is_cloud_mode,
+            is_ambient_agent,
+            None,
             ctx,
         );
 
@@ -386,7 +437,8 @@ impl TerminalManager {
             initial_size,
             window_id,
             enable_orchestration_polling,
-            true, // is_cloud_mode
+            true, // is_ambient_agent
+            None,
             ctx,
         )
     }
@@ -496,6 +548,9 @@ impl TerminalManager {
         self.model
             .lock()
             .set_shared_session_status(SharedSessionStatus::ViewPending);
+        self.view.update(ctx, |view, ctx| {
+            view.notify_shared_session_link_changed(ctx);
+        });
 
         let network = ctx.add_model(|ctx| {
             Network::new(
@@ -520,6 +575,7 @@ impl TerminalManager {
             self.viewer_remote_update_guard.clone(),
             self.orchestration_viewer_model.clone(),
             self.enable_orchestration_polling,
+            self.orchestration_child_conversation_id,
             ctx,
         );
         if !self.outbound_handlers_registered {
@@ -535,6 +591,7 @@ impl TerminalManager {
             // Send model selection updates during session sharing (if viewer has Editor role)
             let current_network_for_models = self.current_network.clone();
             let terminal_view_id = self.view.id();
+            let weak_view_for_models = self.view.downgrade();
             let model_clone = self.model.clone();
             let model_remote_update_guard = self.viewer_remote_update_guard.clone();
             ctx.subscribe_to_model(&LLMPreferences::handle(ctx), move |_prefs, event, ctx| {
@@ -543,9 +600,15 @@ impl TerminalManager {
                     return;
                 }
 
+                let Some(window_id) = weak_view_for_models.window_id(ctx) else {
+                    return;
+                };
+                let scope = ResolvedTeamScope::from_scope(
+                    &UserWorkspaces::as_ref(ctx).team_context_for_window(window_id),
+                );
                 let llm_prefs = &LLMPreferences::as_ref(ctx);
                 let selected_model_id: String = llm_prefs
-                    .get_active_base_model(ctx, Some(terminal_view_id))
+                    .get_active_base_model(&scope, ctx, Some(terminal_view_id))
                     .id
                     .clone()
                     .into();
@@ -763,6 +826,7 @@ impl TerminalManager {
         viewer_remote_update_guard: RemoteUpdateGuard,
         orchestration_viewer_model: Arc<FairMutex<Option<ModelHandle<OrchestrationViewerModel>>>>,
         enable_orchestration_polling: bool,
+        orchestration_child_conversation_id: Option<AIConversationId>,
         ctx: &mut AppContext,
     ) {
         // We use a weak view handle instead of a strong reference because we may add a subscription to the view which moves a strong reference of the Model into the callback,
@@ -836,28 +900,32 @@ impl TerminalManager {
                         ActiveAgentViewsModel::handle(ctx).update(ctx, |model, ctx| {
                             model.register_ambient_session(terminal_view_id, task_id, ctx);
                         });
+
+                        // REMOTE-2661: `resolve_ai_query_routing` reads this cache synchronously,
+                        // so warm it eagerly here rather than depend on the task list's own
+                        // polling having reached this task already (e.g. a direct session-link
+                        // join, bypassing the task list).
+                        AgentConversationsModel::handle(ctx).update(ctx, |model, ctx| {
+                            model.get_or_async_fetch_task_data(&task_id, ctx);
+                        });
                     }
                 }
 
                 if enable_orchestration_polling
                     && orchestration_viewer_model.lock().is_none()
-                {
-                    if let Some(task_id) = ambient_task_id {
+                    && let Some(task_id) = ambient_task_id {
                         let terminal_view_id = view.id();
-                        let weak_view_handle_for_orch = weak_view_handle.clone();
                         let orchestration_viewer_model_slot =
                             orchestration_viewer_model.clone();
                         let model = ctx.add_model(|model_ctx| {
                             OrchestrationViewerModel::new(
                                 task_id,
                                 terminal_view_id,
-                                weak_view_handle_for_orch,
                                 model_ctx,
                             )
                         });
                         *orchestration_viewer_model_slot.lock() = Some(model);
                     }
-                }
 
                 let session_id = network.as_ref(ctx).session_id();
                 Manager::handle(ctx).update(ctx, |manager, ctx| {
@@ -866,12 +934,16 @@ impl TerminalManager {
 
                 view.update(ctx, |terminal_view, ctx| {
                     if let Some(task_id) = ambient_task_id {
-                        if let Some(ambient_agent_view_model) =
-                            terminal_view.ambient_agent_view_model()
-                        {
-                            ambient_agent_view_model.update(ctx, |model, ctx| {
-                                model.enter_viewing_existing_session(task_id, ctx);
-                            });
+                        let had_model = terminal_view.ambient_agent_view_model().is_some();
+                        // Begin viewing the ambient run. For top-level ambient viewers
+                        // (`enable_orchestration_polling`) that joined without a model — e.g.
+                        // a raw `shared_session` link that turns out to be a cloud run — this
+                        // creates and wires the model now that the source is known to be
+                        // ambient. Hidden orchestration child viewers intentionally have no
+                        // model, so we only initialize an already-present one for them.
+                        if enable_orchestration_polling || had_model {
+                            terminal_view
+                                .begin_viewing_ambient_session(task_id, session_id, ctx);
                         }
                     }
 
@@ -887,36 +959,23 @@ impl TerminalManager {
                 });
 
                 #[cfg(target_family = "wasm")]
-                crate::platform::wasm::emit_event(crate::platform::wasm::WarpEvent::SessionJoined);
+                emit_event(WarpEvent::SessionJoined);
             }
             NetworkEvent::SessionEnded { reason } => {
                 let Some(view) = weak_view_handle.upgrade(ctx) else {
                     return;
                 };
                 let is_ambient_agent = model.lock().is_shared_ambient_agent_session();
-                if is_ambient_agent {
-                    if !Self::end_current_ambient_session(
-                        &view,
-                        model.clone(),
-                        &current_network,
-                        &network,
-                        ctx,
-                    ) {
-                        return;
-                    }
-                    // Non-owner viewers (read-only) won't get a follow-up
-                    // session; owners may handoff via
-                    // `attach_execution_session` (same `TerminalManager`,
-                    // same orchestrator `task_id`), so keep their model.
-                    let is_owner = view.read(ctx, |terminal_view, app| {
-                        terminal_view.owned_ambient_agent_task_id(app).is_some()
-                    });
-                    if !is_owner {
-                        Self::stop_orchestration_polling(&orchestration_viewer_model, ctx);
-                    }
-                } else {
-                    Self::stop_orchestration_polling(&orchestration_viewer_model, ctx);
-                    Self::shared_session_ended(&view, model.clone(), ctx);
+                if !Self::handle_viewer_session_end(
+                    &view,
+                    model.clone(),
+                    &current_network,
+                    &network,
+                    &orchestration_viewer_model,
+                    is_ambient_agent,
+                    ctx,
+                ) {
+                    return;
                 }
                 view.update(ctx, |terminal_view, ctx| {
                     let reason_string = session_ended_reason_string(reason);
@@ -948,10 +1007,23 @@ impl TerminalManager {
                 let Some(view) = weak_view_handle.upgrade(ctx) else {
                     return;
                 };
-                // Viewer has been removed and will not re-attach; stop the
-                // children-polling background work.
-                Self::stop_orchestration_polling(&orchestration_viewer_model, ctx);
-                Self::shared_session_ended(&view, model.clone(), ctx);
+                // Viewer access was removed and the network will not re-attach.
+                // Ambient agent panes route through the resumable
+                // execution-ended path (clearing the now-dead live session) so
+                // an owner can still start a cloud follow-up; non-ambient
+                // viewers fall back to the generic finished-viewer teardown.
+                let is_ambient_agent = model.lock().is_shared_ambient_agent_session();
+                if !Self::handle_viewer_session_end(
+                    &view,
+                    model.clone(),
+                    &current_network,
+                    &network,
+                    &orchestration_viewer_model,
+                    is_ambient_agent,
+                    ctx,
+                ) {
+                    return;
+                }
                 view.update(ctx, |terminal_view, ctx| {
                     let reason_string = viewer_removed_reason_string(reason);
                     terminal_view.show_persistent_toast(reason_string, ToastFlavor::Error, ctx);
@@ -959,14 +1031,31 @@ impl TerminalManager {
             }
             NetworkEvent::FailedToJoin { reason } => {
                 let session_id = network.as_ref(ctx).session_id();
-                log::warn!(
-                    "viewer TerminalManager: NetworkEvent::FailedToJoin \
-                     session_id={session_id} reason={reason:?}; pane stays in ViewPending \
-                     until manual retry or a fresh ensure_shared_session_viewer_child_pane"
+                log::debug!(
+                    "[shared-session] viewer TerminalManager: NetworkEvent::FailedToJoin \
+                     session_id={session_id} reason={reason:?} \
+                     orchestration_child_conversation_id={orchestration_child_conversation_id:?}"
                 );
                 let Some(view) = weak_view_handle.upgrade(ctx) else {
                     return;
                 };
+                if matches!(
+                    reason,
+                    FailedToJoinReason::SessionNotFound
+                        | FailedToJoinReason::SessionNotAccessible
+                )
+                    && let Some(conversation_id) = orchestration_child_conversation_id
+                {
+                    view.update(ctx, |_terminal_view, ctx| {
+                        ctx.emit(
+                            TerminalViewEvent::OrchestrationChildSharedSessionJoinFailed {
+                                conversation_id,
+                                session_id,
+                            },
+                        );
+                    });
+                    return;
+                }
                 view.update(ctx, |terminal_view, ctx| {
                     terminal_view.show_persistent_toast(
                         reason.user_facing_error_message().to_string(),
@@ -979,17 +1068,35 @@ impl TerminalManager {
                 let Some(view) = weak_view_handle.upgrade(ctx) else {
                     return;
                 };
-                // Reconnection has been abandoned; stop the children-polling
-                // background work.
-                Self::stop_orchestration_polling(&orchestration_viewer_model, ctx);
-                Self::shared_session_ended(&view, model.clone(), ctx);
-                view.update(ctx, |terminal_view, ctx| {
-                    terminal_view.show_persistent_toast(
-                        "Failed to reconnect. Please try again later.".to_owned(),
-                        ToastFlavor::Error,
-                        ctx,
-                    );
-                });
+                // Reconnection has been abandoned. Ambient agent panes route
+                // through the resumable execution-ended path (which clears the
+                // stale live-session state so an owner can start a cloud
+                // follow-up); non-ambient viewers fall back to the generic
+                // finished-viewer teardown.
+                let is_ambient_agent = model.lock().is_shared_ambient_agent_session();
+                if !Self::handle_viewer_session_end(
+                    &view,
+                    model.clone(),
+                    &current_network,
+                    &network,
+                    &orchestration_viewer_model,
+                    is_ambient_agent,
+                    ctx,
+                ) {
+                    return;
+                }
+                // Ambient panes surface the resumable tombstone / follow-up
+                // input instead, so the generic "please try again" toast (which
+                // implies a retryable transport error) would be misleading.
+                if !is_ambient_agent {
+                    view.update(ctx, |terminal_view, ctx| {
+                        terminal_view.show_persistent_toast(
+                            "Failed to reconnect. Please try again later.".to_owned(),
+                            ToastFlavor::Error,
+                            ctx,
+                        );
+                    });
+                }
             }
             NetworkEvent::SharerActivePromptUpdated(active_prompt_update) => {
                 Self::handle_active_prompt_update(
@@ -1408,9 +1515,9 @@ impl TerminalManager {
                         });
                     }
                     Err(e) => {
-                        log::error!(
-                            "Failed to deserialize prompt snapshot from shared session server: {e}"
-                        )
+                        report_error!(anyhow::Error::new(e).context(
+                            "Failed to deserialize prompt snapshot from shared session server"
+                        ))
                     }
                 }
             }
@@ -1441,7 +1548,13 @@ impl TerminalManager {
         };
 
         let terminal_view_id = view.id();
-        apply_selected_agent_model_update(terminal_view_id, selected_model, guard, ctx);
+        apply_selected_agent_model_update(
+            weak_view_handle,
+            terminal_view_id,
+            selected_model,
+            guard,
+            ctx,
+        );
     }
 
     fn handle_input_mode_update(
@@ -1676,13 +1789,10 @@ impl TerminalManager {
     /// `ctx.spawn` continuations are entity-scoped, so dropping the
     /// entity makes them no-ops; no explicit `.abort()` needed.
     ///
-    /// Under `FeatureFlag::OrchestrationViewerStreamer`, the model also
-    /// holds a viewer-mode registration on the shared
+    /// The model also holds a viewer-mode registration on the shared
     /// [`OrchestrationEventStreamer`]; we unregister explicitly here so
     /// the streamer can refcount-tear-down the ancestor SSE on the last
-    /// pane close. The unregister API is idempotent, so calling it when
-    /// the flag is off (or when the streamer has already removed the
-    /// entry) is harmless.
+    /// pane close. The unregister API is idempotent.
     fn stop_orchestration_polling(
         orchestration_viewer_model: &Arc<FairMutex<Option<ModelHandle<OrchestrationViewerModel>>>>,
         ctx: &mut AppContext,
@@ -1696,13 +1806,62 @@ impl TerminalManager {
             "[orch-viewer] stopping orchestration viewer model parent_task_id={parent_task_id} \
              consumer_id={consumer_id:?}"
         );
-        if FeatureFlag::OrchestrationViewerStreamer.is_enabled() {
-            OrchestrationEventStreamer::handle(ctx).update(ctx, move |streamer, _ctx| {
-                streamer.unregister_viewer_mode_consumer(parent_task_id, consumer_id);
-            });
-        }
+        OrchestrationEventStreamer::handle(ctx).update(ctx, move |streamer, _ctx| {
+            streamer.unregister_viewer_mode_consumer(parent_task_id, consumer_id);
+        });
         // `handle` drops here, releasing the per-pane viewer model.
         drop(handle);
+    }
+
+    /// Common teardown for the viewer session-end network events
+    /// (`SessionEnded`, `ViewerRemoved`, `FailedToReconnect`).
+    ///
+    /// Ambient agent panes route through [`Self::end_current_ambient_session`],
+    /// which clears the live `active_execution_session_id`, records the ended
+    /// session, and surfaces the resumable tombstone / follow-up input — so a
+    /// session lost via reconnect failure or access removal lands in the same
+    /// editable post-run state as a clean `SessionEnded`, rather than leaving a
+    /// stale "session is live" gate that misroutes follow-ups to a local agent.
+    /// Non-ambient panes use the generic [`Self::shared_session_ended`]
+    /// finished-viewer teardown (which cancels in-progress conversations).
+    ///
+    /// Returns `false` when an ambient end was ignored because the ended network
+    /// is no longer the current one (a stale event); callers should bail without
+    /// surfacing an end-of-session toast.
+    fn handle_viewer_session_end(
+        terminal_view: &ViewHandle<TerminalView>,
+        model: Arc<FairMutex<TerminalModel>>,
+        current_network: &Arc<FairMutex<Option<ModelHandle<Network>>>>,
+        ended_network: &ModelHandle<Network>,
+        orchestration_viewer_model: &Arc<FairMutex<Option<ModelHandle<OrchestrationViewerModel>>>>,
+        is_ambient_agent: bool,
+        ctx: &mut AppContext,
+    ) -> bool {
+        if is_ambient_agent {
+            if !Self::end_current_ambient_session(
+                terminal_view,
+                model,
+                current_network,
+                ended_network,
+                ctx,
+            ) {
+                return false;
+            }
+            // Non-owner viewers (read-only) won't get a follow-up session;
+            // owners may handoff via `attach_execution_session` (same
+            // `TerminalManager`, same orchestrator `task_id`), so keep their
+            // model.
+            let is_owner = terminal_view.read(ctx, |terminal_view, app| {
+                terminal_view.owned_ambient_agent_task_id(app).is_some()
+            });
+            if !is_owner {
+                Self::stop_orchestration_polling(orchestration_viewer_model, ctx);
+            }
+        } else {
+            Self::stop_orchestration_polling(orchestration_viewer_model, ctx);
+            Self::shared_session_ended(terminal_view, model, ctx);
+        }
+        true
     }
 
     fn shared_session_ended(
@@ -1788,6 +1947,9 @@ impl TerminalManager {
                 terminal_view.on_ambient_agent_execution_ended(ctx);
             });
         }
+        terminal_view.update(ctx, |terminal_view, ctx| {
+            terminal_view.notify_shared_session_link_changed(ctx);
+        });
         if Self::current_network(current_network)
             .is_some_and(|network| network.as_ref(ctx).session_id() == ended_session_id)
         {

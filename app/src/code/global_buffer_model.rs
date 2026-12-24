@@ -2,30 +2,32 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
+use ::remote_server::manager::RemoteServerManager;
 use bimap::BiMap;
 use futures_util::stream::AbortHandle;
 use lsp::types::TextDocumentContentChangeEvent;
 use lsp::{LspManagerModel, LspServerLogLevel, LspServerModel};
-use remote_server::manager::RemoteServerManager;
 use string_offset::{ByteOffset, CharOffset};
 use vec1::vec1;
-use warp_core::features::FeatureFlag;
 use warp_core::safe_error;
 use warp_editor::content::buffer::{Buffer, ToBufferCharOffset};
-use warp_editor::content::diff::{text_diff, TextDiff};
+use warp_editor::content::diff::{TextDiff, text_diff};
 use warp_editor::content::edit::PreciseDelta;
 use warp_editor::content::version::BufferVersion;
+use warp_features::FeatureFlag;
 use warp_util::content_version::ContentVersion;
 use warp_util::file::{FileId, FileLoadError, FileSaveError};
 use warp_util::host_id::HostId;
+use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warp_util::remote_path::RemotePath;
 use warp_util::standardized_path::StandardizedPath;
 use warpui::r#async::Timer;
 use warpui::{Entity, ModelContext, ModelHandle, SingletonEntity, WeakModelHandle};
 
-use super::buffer_location::{LocalOrRemotePath, SyncClock};
+use super::buffer_location::SyncClock;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "local_fs")] {
@@ -67,7 +69,7 @@ struct PendingEditBatch {
     expected_server_version: u64,
     /// Accumulated `TextEdit`s — each edit's offsets reference the buffer state
     /// AFTER all previous edits in this batch have been applied.
-    edits: Vec<remote_server::proto::TextEdit>,
+    edits: Vec<::remote_server::proto::TextEdit>,
     /// The client version to send (updated on each append).
     latest_client_version: ContentVersion,
     /// Handle to cancel the debounce timer when a new edit arrives or the
@@ -82,7 +84,7 @@ impl PendingEditBatch {
     /// Note: `send_buffer_edit` uses best-effort `try_send` on an unbounded
     /// channel, so it can only fail if the connection is closed (in which
     /// case the subsequent `save_buffer` would also fail).
-    fn flush(self, client: &remote_server::client::RemoteServerClient, path: &str) {
+    fn flush(self, client: &::remote_server::client::RemoteServerClient, path: &str) {
         if let Some(timer) = &self.debounce_timer {
             timer.abort();
         }
@@ -269,7 +271,7 @@ pub enum GlobalBufferModelEvent {
     },
     FailedToSave {
         file_id: FileId,
-        error: Rc<FileSaveError>,
+        error: Arc<FileSaveError>,
     },
     /// A remote buffer update conflicted with local edits.
     /// The UI should present a resolution dialog.
@@ -335,7 +337,7 @@ impl GlobalBufferModel {
         // Subscribe to remote buffer updates from the RemoteServerManager.
         #[cfg(feature = "local_tty")]
         if FeatureFlag::SshRemoteServer.is_enabled() {
-            use remote_server::manager::{RemoteServerManager, RemoteServerManagerEvent};
+            use ::remote_server::manager::{RemoteServerManager, RemoteServerManagerEvent};
             let mgr = RemoteServerManager::handle(_ctx);
             _ctx.subscribe_to_model(&mgr, |me, _, event, ctx| match event {
                 RemoteServerManagerEvent::BufferUpdated {
@@ -655,16 +657,16 @@ impl GlobalBufferModel {
             // but the content is identical (e.g. after a save). Sending an empty
             // BufferUpdatedPush would cause clients to advance base_content_version
             // without updating the buffer version, creating a spurious mismatch.
-            if !char_offset_edits.is_empty() {
-                if let BufferSource::ServerLocal { sync_clock, .. } = &mut state.source {
-                    let new_sv = sync_clock.bump_server();
-                    ctx.emit(GlobalBufferModelEvent::ServerLocalBufferUpdated {
-                        file_id,
-                        edits: char_offset_edits,
-                        new_server_version: new_sv,
-                        expected_client_version: sync_clock.client_version,
-                    });
-                }
+            if !char_offset_edits.is_empty()
+                && let BufferSource::ServerLocal { sync_clock, .. } = &mut state.source
+            {
+                let new_sv = sync_clock.bump_server();
+                ctx.emit(GlobalBufferModelEvent::ServerLocalBufferUpdated {
+                    file_id,
+                    edits: char_offset_edits,
+                    new_server_version: new_sv,
+                    expected_client_version: sync_clock.client_version,
+                });
             }
         } else {
             ctx.emit(GlobalBufferModelEvent::BufferUpdatedFromFileEvent {
@@ -753,10 +755,10 @@ impl GlobalBufferModel {
 
                             // Abort any pending diff parse since the buffer has
                             // user edits that we must not overwrite.
-                            if let Some(state) = self.buffers.get_mut(id) {
-                                if let Some(pending) = state.pending_diff_parse.take() {
-                                    pending.abort_handle.abort();
-                                }
+                            if let Some(state) = self.buffers.get_mut(id)
+                                && let Some(pending) = state.pending_diff_parse.take()
+                            {
+                                pending.abort_handle.abort();
                             }
 
                             if internal_base_version != Some(*base_version) {
@@ -810,58 +812,60 @@ impl GlobalBufferModel {
         ctx: &mut ModelContext<Self>,
     ) -> Result<(), FileSaveError> {
         // Check if this is a remote buffer — save via the remote server RPC.
-        if let Some(state) = self.buffers.get_mut(&file_id) {
-            if let BufferSource::Remote {
+        if let Some(state) = self.buffers.get_mut(&file_id)
+            && let BufferSource::Remote {
                 remote_path,
                 pending_batch,
                 ..
             } = &mut state.source
-            {
-                let host_id = remote_path.host_id.clone();
-                let path = remote_path.path.as_str().to_string();
-                let manager = RemoteServerManager::handle(ctx);
+        {
+            let host_id = remote_path.host_id.clone();
+            let path = remote_path.path.as_str().to_string();
+            let manager = RemoteServerManager::handle(ctx);
 
-                // Flush any pending edit batch so the server has the latest
-                // content before persisting to disk.
-                if let Some(batch) = pending_batch.take() {
-                    let Some(client) = manager.as_ref(ctx).client_for_host(&host_id) else {
-                        safe_error!(
-                            safe: ("[remote-buffer] No remote server client at buffer save time"),
-                            full: ("[remote-buffer] No remote server client for save: host={host_id:?}")
-                        );
-                        return Err(FileSaveError::RemoteError(
-                            "No remote server client available".to_string(),
-                        ));
-                    };
-                    batch.flush(client, &path);
-                }
-
-                let handle = manager.as_ref(ctx).host_request_handle(&host_id);
-                ctx.spawn(
-                    async move { handle.save_buffer(path).await },
-                    move |_me, result, ctx| match result {
-                        Ok(()) => {
-                            ctx.emit(GlobalBufferModelEvent::FileSaved {
-                                file_id,
-                                content_version: version,
-                            });
-                        }
-                        Err(error) => {
-                            log::warn!("Remote save failed: {error}");
-                            ctx.emit(GlobalBufferModelEvent::FailedToSave {
-                                file_id,
-                                error: Rc::new(FileSaveError::RemoteError(error.to_string())),
-                            });
-                        }
-                    },
-                );
-                return Ok(());
+            // Flush any pending edit batch so the server has the latest
+            // content before persisting to disk.
+            if let Some(batch) = pending_batch.take() {
+                let Some(client) = manager.as_ref(ctx).client_for_host(&host_id) else {
+                    safe_error!(
+                        safe: ("[remote-buffer] No remote server client at buffer save time"),
+                        full: ("[remote-buffer] No remote server client for save: host={host_id:?}")
+                    );
+                    return Err(FileSaveError::RemoteError(
+                        "No remote server client available".to_string(),
+                    ));
+                };
+                batch.flush(client, &path);
             }
+
+            let handle = manager.as_ref(ctx).host_request_handle(&host_id);
+            ctx.spawn(
+                async move { handle.save_buffer(path).await },
+                move |_me, result, ctx| match result {
+                    Ok(()) => {
+                        ctx.emit(GlobalBufferModelEvent::FileSaved {
+                            file_id,
+                            content_version: version,
+                        });
+                    }
+                    Err(error) => {
+                        log::warn!("Remote save failed: {error}");
+                        ctx.emit(GlobalBufferModelEvent::FailedToSave {
+                            file_id,
+                            error: Arc::new(FileSaveError::RemoteError(error.to_string())),
+                        });
+                    }
+                },
+            );
+            return Ok(());
         }
 
-        FileModel::handle(ctx).update(ctx, |file_model, ctx| {
-            file_model.save(file_id, content, version, ctx)
-        })
+        // Completion is observed via `FileModelEvent`s; drop the save future.
+        FileModel::handle(ctx)
+            .update(ctx, |file_model, ctx| {
+                file_model.save(file_id, content, version, ctx)
+            })
+            .map(drop)
     }
 
     /// Rename a file and save its content via FileModel.
@@ -874,9 +878,12 @@ impl GlobalBufferModel {
         version: ContentVersion,
         ctx: &mut ModelContext<Self>,
     ) -> Result<(), FileSaveError> {
-        FileModel::handle(ctx).update(ctx, |file_model, ctx| {
-            file_model.rename_and_save(file_id, new_path, content, version, ctx)
-        })
+        // Completion is observed via `FileModelEvent`s; drop the save future.
+        FileModel::handle(ctx)
+            .update(ctx, |file_model, ctx| {
+                file_model.rename_and_save(file_id, new_path, content, version, ctx)
+            })
+            .map(drop)
     }
 
     /// Delete a file via FileModel.
@@ -887,9 +894,12 @@ impl GlobalBufferModel {
         version: ContentVersion,
         ctx: &mut ModelContext<Self>,
     ) -> Result<(), FileSaveError> {
-        FileModel::handle(ctx).update(ctx, |file_model, ctx| {
-            file_model.delete(file_id, version, ctx)
-        })
+        // Completion is observed via `FileModelEvent`s; drop the delete future.
+        FileModel::handle(ctx)
+            .update(ctx, |file_model, ctx| {
+                file_model.delete(file_id, version, ctx)
+            })
+            .map(drop)
     }
 
     /// Remove a tracked buffer, cleaning up FileModel and LSP state.
@@ -1096,10 +1106,10 @@ impl GlobalBufferModel {
                     .and_then(|id| me.buffers.get(&id))
                     .and_then(|state| state.latest_buffer_version);
 
-                if let Some(id) = fid {
-                    if let Some(state) = me.buffers.get_mut(&id) {
-                        state.latest_buffer_version = Some(buffer_version.as_usize());
-                    }
+                if let Some(id) = fid
+                    && let Some(state) = me.buffers.get_mut(&id)
+                {
+                    state.latest_buffer_version = Some(buffer_version.as_usize());
                 }
 
                 if matches!(origin, EditOrigin::SystemEdit) && version_matches_initial {
@@ -1167,17 +1177,17 @@ impl GlobalBufferModel {
             .cloned()
         {
             debug_assert!(self.buffers.contains_key(&id));
-            if let Some(state) = self.buffers.get(&id) {
-                if let Some(handle) = state.buffer.upgrade(ctx) {
-                    // Only emit buffer loaded if the base content version is set.
-                    if state.is_loaded() {
-                        ctx.emit(GlobalBufferModelEvent::BufferLoaded {
-                            file_id: id,
-                            content_version: handle.as_ref(ctx).version(),
-                        });
-                    }
-                    return BufferState::new(id, handle.clone());
+            if let Some(state) = self.buffers.get(&id)
+                && let Some(handle) = state.buffer.upgrade(ctx)
+            {
+                // Only emit buffer loaded if the base content version is set.
+                if state.is_loaded() {
+                    ctx.emit(GlobalBufferModelEvent::BufferLoaded {
+                        file_id: id,
+                        content_version: handle.as_ref(ctx).version(),
+                    });
                 }
+                return BufferState::new(id, handle.clone());
             }
         }
 
@@ -1266,10 +1276,10 @@ impl GlobalBufferModel {
 
                 // Always update the latest buffer version when we receive a ContentUpdated event,
                 // even if we early return. This ensures we track versioning correctly.
-                if let Some(id) = file_id {
-                    if let Some(state) = me.buffers.get_mut(&id) {
-                        state.latest_buffer_version = Some(buffer_version.as_usize());
-                    }
+                if let Some(id) = file_id
+                    && let Some(state) = me.buffers.get_mut(&id)
+                {
+                    state.latest_buffer_version = Some(buffer_version.as_usize());
                 }
 
                 // If this is a system edit AND the current buffer version matches the initial version
@@ -1328,12 +1338,12 @@ impl GlobalBufferModel {
     }
 
     fn log_lsp_sync_debug(&self, path: &Path, message: String, ctx: &mut ModelContext<Self>) {
-        if cfg!(debug_assertions) {
-            if let Some(server) = self.lsp_server_for_path(path, ctx) {
-                server
-                    .as_ref(ctx)
-                    .log_to_server_log(LspServerLogLevel::Info, message);
-            }
+        if cfg!(debug_assertions)
+            && let Some(server) = self.lsp_server_for_path(path, ctx)
+        {
+            server
+                .as_ref(ctx)
+                .log_to_server_log(LspServerLogLevel::Info, message);
         }
     }
 
@@ -1657,18 +1667,17 @@ impl GlobalBufferModel {
         let location = LocalOrRemotePath::Remote(remote_path.clone());
 
         // Return existing buffer if already open.
-        if let Some(id) = self.location_to_id.get_by_left(&location).cloned() {
-            if let Some(state) = self.buffers.get(&id) {
-                if let Some(handle) = state.buffer.upgrade(ctx) {
-                    if state.is_loaded() {
-                        ctx.emit(GlobalBufferModelEvent::BufferLoaded {
-                            file_id: id,
-                            content_version: handle.as_ref(ctx).version(),
-                        });
-                    }
-                    return BufferState::new(id, handle.clone());
-                }
+        if let Some(id) = self.location_to_id.get_by_left(&location).cloned()
+            && let Some(state) = self.buffers.get(&id)
+            && let Some(handle) = state.buffer.upgrade(ctx)
+        {
+            if state.is_loaded() {
+                ctx.emit(GlobalBufferModelEvent::BufferLoaded {
+                    file_id: id,
+                    content_version: handle.as_ref(ctx).version(),
+                });
             }
+            return BufferState::new(id, handle.clone());
         }
 
         let file_id = FileId::new();
@@ -1710,7 +1719,7 @@ impl GlobalBufferModel {
                     let Some(buffer) = state.buffer.upgrade(ctx) else {
                         return;
                     };
-                    let edits: Vec<remote_server::proto::TextEdit> = delta
+                    let edits: Vec<::remote_server::proto::TextEdit> = delta
                         .precise_deltas
                         .iter()
                         .map(|d| {
@@ -1719,7 +1728,7 @@ impl GlobalBufferModel {
                                 .as_ref(ctx)
                                 .text_in_range(d.resolved_range.clone())
                                 .into_string();
-                            remote_server::proto::TextEdit {
+                            ::remote_server::proto::TextEdit {
                                 start_offset: d.replaced_range.start.as_usize() as u64,
                                 end_offset: d.replaced_range.end.as_usize() as u64,
                                 text,
@@ -1752,12 +1761,11 @@ impl GlobalBufferModel {
                         },
                     );
                     // Re-borrow after ctx.spawn since the closure captured `me`.
-                    if let Some(state) = me.buffers.get_mut(&file_id) {
-                        if let BufferSource::Remote { pending_batch, .. } = &mut state.source {
-                            if let Some(batch) = pending_batch.as_mut() {
-                                batch.debounce_timer = Some(handle.abort_handle());
-                            }
-                        }
+                    if let Some(state) = me.buffers.get_mut(&file_id)
+                        && let BufferSource::Remote { pending_batch, .. } = &mut state.source
+                        && let Some(batch) = pending_batch.as_mut()
+                    {
+                        batch.debounce_timer = Some(handle.abort_handle());
                     }
                 }
             });
@@ -1800,7 +1808,7 @@ impl GlobalBufferModel {
     fn apply_open_buffer_response(
         &mut self,
         file_id: FileId,
-        result: Result<remote_server::proto::OpenBufferResponse, String>,
+        result: Result<::remote_server::proto::OpenBufferResponse, String>,
         ctx: &mut ModelContext<Self>,
     ) {
         let res = result.and_then(|res| {
@@ -1813,8 +1821,8 @@ impl GlobalBufferModel {
             })
         });
         match res {
-            Ok(remote_server::proto::open_buffer_response::Result::Success(
-                remote_server::proto::OpenBufferSuccess {
+            Ok(::remote_server::proto::open_buffer_response::Result::Success(
+                ::remote_server::proto::OpenBufferSuccess {
                     content,
                     server_version,
                 },
@@ -1861,8 +1869,8 @@ impl GlobalBufferModel {
                     content_version: version,
                 });
             }
-            Ok(remote_server::proto::open_buffer_response::Result::Error(
-                remote_server::proto::FileOperationError { message: error },
+            Ok(::remote_server::proto::open_buffer_response::Result::Error(
+                ::remote_server::proto::FileOperationError { message: error },
             ))
             | Err(error) => {
                 log::warn!("[remote-buffer] Failed to open remote buffer: {error}");
@@ -1908,7 +1916,7 @@ impl GlobalBufferModel {
     pub fn apply_client_edit(
         &mut self,
         file_id: FileId,
-        edits: &[super::super::remote_server::proto::TextEdit],
+        edits: &[::remote_server::proto::TextEdit],
         expected_server_version: ContentVersion,
         new_client_version: ContentVersion,
         ctx: &mut ModelContext<Self>,
@@ -1977,9 +1985,12 @@ impl GlobalBufferModel {
         };
         let content = buffer.as_ref(ctx).text().into_string();
         let version = buffer.as_ref(ctx).version();
-        FileModel::handle(ctx).update(ctx, |file_model, ctx| {
-            file_model.save(file_id, content, version, ctx)
-        })
+        // Completion is observed via `FileModelEvent`s; drop the save future.
+        FileModel::handle(ctx)
+            .update(ctx, |file_model, ctx| {
+                file_model.save(file_id, content, version, ctx)
+            })
+            .map(drop)
     }
 
     /// Resolve a conflict by accepting the client's content.
@@ -2023,9 +2034,12 @@ impl GlobalBufferModel {
         let content = client_content.to_string();
         let save_version = ContentVersion::new();
         state.set_base_content_version(save_version);
-        FileModel::handle(ctx).update(ctx, |file_model, ctx| {
-            file_model.save(file_id, content, save_version, ctx)
-        })
+        // Completion is observed via `FileModelEvent`s; drop the save future.
+        FileModel::handle(ctx)
+            .update(ctx, |file_model, ctx| {
+                file_model.save(file_id, content, save_version, ctx)
+            })
+            .map(drop)
     }
 
     // ── Public accessors ──────────────────────────────────────────────
@@ -2230,12 +2244,11 @@ impl GlobalBufferModel {
         };
 
         // Discard any pending batch — conflict resolution handles re-sync.
-        if let Some(state) = self.buffers.get_mut(&file_id) {
-            if let BufferSource::Remote { pending_batch, .. } = &mut state.source {
-                if let Some(batch) = pending_batch.take() {
-                    batch.discard();
-                }
-            }
+        if let Some(state) = self.buffers.get_mut(&file_id)
+            && let BufferSource::Remote { pending_batch, .. } = &mut state.source
+            && let Some(batch) = pending_batch.take()
+        {
+            batch.discard();
         }
 
         ctx.emit(GlobalBufferModelEvent::RemoteBufferConflict { file_id });
@@ -2365,7 +2378,7 @@ impl GlobalBufferModel {
     fn push_edit_to_pending_batch(
         &mut self,
         file_id: FileId,
-        edits: Vec<remote_server::proto::TextEdit>,
+        edits: Vec<::remote_server::proto::TextEdit>,
         _ctx: &mut ModelContext<Self>,
     ) {
         let Some(state) = self.buffers.get_mut(&file_id) else {

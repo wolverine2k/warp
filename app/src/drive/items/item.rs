@@ -1,5 +1,10 @@
+use cloud_objects::cloud_object::Owner;
+use cloud_objects::drive::CloudObjectTypeAndId;
 use pathfinder_geometry::rect::RectF;
 use pathfinder_geometry::vector::Vector2F;
+use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::{ICON_DIMENSIONS, Icon};
+use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
     AcceptedByDropTarget, Border, ChildAnchor, ConstrainedBox, Container, CornerRadius,
     CrossAxisAlignment, Draggable, DraggableState, DropShadow, Empty, Flex, Hoverable,
@@ -15,24 +20,20 @@ use warpui::ui_components::text::Span;
 use warpui::{AppContext, Element, SingletonEntity, ViewHandle};
 
 use super::WarpDriveItemId;
-use crate::appearance::Appearance;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::cloud_object::model::view::CloudViewModel;
-use crate::cloud_object::{CloudObject, CloudObjectLocation, CloudObjectMetadataExt, Owner, Space};
+use crate::cloud_object::{CloudObject, CloudObjectLocation, CloudObjectMetadataExt, Space};
 use crate::drive::index::{
-    DriveIndexAction, AUTOSCROLL_DETECTION_DISTANCE, AUTOSCROLL_SPEED_MULTIPLIER,
-    DRIVE_INDEX_VIEW_POSITION_ID, FOLDER_DEPTH_INDENT, INDEX_CONTENT_MARGIN_LEFT, ITEM_FONT_SIZE,
+    AUTOSCROLL_DETECTION_DISTANCE, AUTOSCROLL_SPEED_MULTIPLIER, DRIVE_INDEX_VIEW_POSITION_ID,
+    DriveIndexAction, FOLDER_DEPTH_INDENT, INDEX_CONTENT_MARGIN_LEFT, ITEM_FONT_SIZE,
     ITEM_MARGIN_BOTTOM, ITEM_PADDING_HORIZONTAL, ITEM_PADDING_VERTICAL,
 };
 use crate::drive::items::WarpDriveItem;
 use crate::drive::panel::WARP_DRIVE_POSITION_ID;
-use crate::drive::CloudObjectTypeAndId;
 use crate::menu::Menu;
-use crate::ui_components::blended_colors;
-use crate::ui_components::icons::{Icon, ICON_DIMENSIONS};
 use crate::ui_components::menu_button::{
-    highlight_icon_button_with_context_menu_drive, icon_button_with_context_menu_drive,
-    MenuDirection,
+    MenuDirection, highlight_icon_button_with_context_menu_drive,
+    icon_button_with_context_menu_drive,
 };
 use crate::workspace::header_toolbar_item::HeaderToolbarItemKind;
 use crate::workspace::tab_settings::TabSettings;
@@ -88,7 +89,7 @@ impl WarpDriveItemStyles {
         WarpDriveItemStyles {
             item_height,
             default: UiComponentStyles::default()
-                .set_font_color(blended_colors::text_sub(theme, background))
+                .set_font_color(internal_colors::text_sub(theme, background))
                 .set_font_family_id(appearance.ui_builder().ui_font_family())
                 .set_font_size(ITEM_FONT_SIZE),
             dragged: UiComponentStyles::default()
@@ -102,7 +103,7 @@ impl WarpDriveItemStyles {
             hovered: UiComponentStyles::default()
                 .set_font_family_id(appearance.ui_builder().ui_font_family())
                 .set_font_size(ITEM_FONT_SIZE)
-                .set_font_color(blended_colors::text_main(theme, background))
+                .set_font_color(internal_colors::text_main(theme, background))
                 .set_background(
                     warp_core::ui::theme::color::internal_colors::fg_overlay_2(theme).into(),
                 ),
@@ -289,10 +290,11 @@ impl<'a> WarpDriveRow<'a> {
         app: &AppContext,
     ) -> Option<Box<dyn Element>> {
         self.item.preview(appearance).map(|content_preview| {
-            let mut stacked_preview_panels: Vec<Box<dyn Element>> =
-                vec![Container::new(content_preview)
+            let mut stacked_preview_panels: Vec<Box<dyn Element>> = vec![
+                Container::new(content_preview)
                     .with_uniform_padding(16.)
-                    .finish()];
+                    .finish(),
+            ];
 
             stacked_preview_panels.extend(self.render_shared_object_owner(appearance, app));
 
@@ -566,7 +568,7 @@ impl<'a> WarpDriveRow<'a> {
             };
 
             let icon_color = style.font_color.unwrap_or_else(|| {
-                blended_colors::text_sub(
+                internal_colors::text_sub(
                     self.appearance.theme(),
                     self.appearance.theme().background(),
                 )

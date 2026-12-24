@@ -11,13 +11,15 @@ cfg_if::cfg_if! {
     if #[cfg(feature = "local_fs")] {
         use chrono::Utc;
         use super::changed_files::ChangedFiles;
-        use crate::index::{is_git_internal_path, matches_gitignores};
+        use repo_metadata::entry::is_git_internal_path;
+        use repo_metadata::matches_gitignores;
         use ignore::gitignore::Gitignore;
         use notify_debouncer_full::notify::{RecursiveMode, WatchFilter};
-        use warp_core::features::FeatureFlag;
+        use warp_features::FeatureFlag;
         use watcher::{BulkFilesystemWatcher, BulkFilesystemWatcherEvent};
         use warpui_core::r#async::Timer;
-        use warp_core::{send_telemetry_from_ctx, report_if_error};
+        use warp_core::send_telemetry_from_ctx;
+        use warp_errors::report_if_error;
         use crate::telemetry::AITelemetryEvent;
         use instant::Instant;
         use warp_core::channel::ChannelState;
@@ -25,6 +27,7 @@ cfg_if::cfg_if! {
     }
 }
 use warp_core::safe_anyhow;
+use warp_errors::report_error;
 use warpui_core::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity};
 
 use super::codebase_index::{CodebaseIndexEvent, RetrievalID, SyncProgress};
@@ -848,7 +851,7 @@ impl CodebaseIndexManager {
     fn watch_path(
         &self,
         root_path: &Path,
-        gitignores: Arc<Vec<Gitignore>>,
+        gitignores: Vec<Arc<Gitignore>>,
         ctx: &mut ModelContext<Self>,
     ) {
         // The codebase indexer only cares about source files:
@@ -912,7 +915,9 @@ impl CodebaseIndexManager {
             ) {
                 Ok(path) => path,
                 Err(e) => {
-                    log::error!("Failed to canonicalize repository path: {e:?}");
+                    report_error!(
+                        anyhow::Error::new(e).context("Failed to canonicalize repository path")
+                    );
                     return false;
                 }
             };
@@ -923,7 +928,7 @@ impl CodebaseIndexManager {
         }) {
             Ok(handle) => handle,
             Err(e) => {
-                log::error!("Failed to start tracking repository: {e:?}");
+                report_error!(anyhow::Error::new(e).context("Failed to start tracking repository"));
                 return false;
             }
         };
@@ -984,34 +989,33 @@ impl CodebaseIndexManager {
                             .as_ref()
                             .is_some_and(|storage| storage.has_snapshot(&p))
                     })
+                && let Some(snapshot_storage) = snapshot_storage.as_ref()
             {
-                if let Some(snapshot_storage) = snapshot_storage.as_ref() {
-                    let read_snapshot_start_time = Instant::now();
-                    match read_snapshot(
-                        store_client.clone(),
-                        snapshot_storage.path(),
-                        repository.clone(),
-                        max_files_repo_limit,
-                        embedding_generation_batch_size,
-                        ctx,
-                    ) {
-                        Ok(snapshot_index) => {
-                            send_telemetry_from_ctx!(
-                                AITelemetryEvent::MerkleTreeSnapshotRebuildSuccess {
-                                    duration: read_snapshot_start_time.elapsed()
-                                },
-                                ctx
-                            );
-                            return snapshot_index;
-                        }
-                        Err(err) => {
-                            send_telemetry_from_ctx!(
-                                AITelemetryEvent::MerkleTreeSnapshotRebuildFailed {
-                                    error: err.to_string()
-                                },
-                                ctx
-                            );
-                        }
+                let read_snapshot_start_time = Instant::now();
+                match read_snapshot(
+                    store_client.clone(),
+                    snapshot_storage.path(),
+                    repository.clone(),
+                    max_files_repo_limit,
+                    embedding_generation_batch_size,
+                    ctx,
+                ) {
+                    Ok(snapshot_index) => {
+                        send_telemetry_from_ctx!(
+                            AITelemetryEvent::MerkleTreeSnapshotRebuildSuccess {
+                                duration: read_snapshot_start_time.elapsed()
+                            },
+                            ctx
+                        );
+                        return snapshot_index;
+                    }
+                    Err(err) => {
+                        send_telemetry_from_ctx!(
+                            AITelemetryEvent::MerkleTreeSnapshotRebuildFailed {
+                                error: err.to_string()
+                            },
+                            ctx
+                        );
                     }
                 }
             }
@@ -1284,7 +1288,10 @@ impl CodebaseIndexManager {
             |_me, (repo_path, result), ctx| {
                 if let Err(err) = result {
                     if ChannelState::enable_debug_features() {
-                        log::error!("Unable to write snapshot for {repo_path:?}: {err:?}");
+                        report_error!(
+                            err.context("Unable to write snapshot"),
+                            extra: { "repo_path" => ?repo_path }
+                        );
                     } else {
                         log::warn!("Unable to write snapshot: {err:?}");
                     }

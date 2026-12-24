@@ -1,6 +1,7 @@
-use warp_core::features::FeatureFlag;
-use warp_core::HostId;
+use ai::llm_id::LLMId;
+use warp_features::FeatureFlag;
 use warp_multi_agent_api as api;
+use warp_util::host_id::HostId;
 
 use super::{
     api_keys_with_warp_credit_fallback_setting, get_supported_cli_agent_tools, get_supported_tools,
@@ -8,7 +9,6 @@ use super::{
 };
 use crate::ai::agent::api::RequestParams;
 use crate::ai::blocklist::SessionContext;
-use crate::ai::llms::LLMId;
 use crate::terminal::model::session::SessionType;
 
 fn request_params_with_ask_user_question_enabled(ask_user_question_enabled: bool) -> RequestParams {
@@ -33,10 +33,12 @@ fn request_params_with_ask_user_question_enabled(ask_user_question_enabled: bool
         mcp_context: None,
         planning_enabled: true,
         should_redact_secrets: false,
+        member_byo_credentials_allowed: false,
         api_keys: None,
         custom_model_providers: None,
         custom_model_routers: None,
         allow_use_of_warp_credits: false,
+        skip_chatgpt_subscription: false,
         autonomy_level: api::AutonomyLevel::Supervised,
         isolation_level: api::IsolationLevel::None,
         web_search_enabled: false,
@@ -53,6 +55,8 @@ fn request_params_with_ask_user_question_enabled(ask_user_question_enabled: bool
         local_provider_compaction_state: Default::default(),
         local_provider_history: Default::default(),
         attachments: Vec::new(),
+        #[cfg(not(target_family = "wasm"))]
+        native_first_turn_send: None,
     }
 }
 
@@ -67,17 +71,18 @@ fn request_params_for_remote(host_id: Option<HostId>) -> RequestParams {
 
 #[test]
 fn api_keys_with_warp_credit_fallback_setting_returns_none_without_keys_or_fallback() {
-    let api_keys = api_keys_with_warp_credit_fallback_setting(None, false);
+    let api_keys = api_keys_with_warp_credit_fallback_setting(None, false, false);
 
     assert!(api_keys.is_none());
 }
 
 #[test]
 fn api_keys_with_warp_credit_fallback_setting_creates_fallback_only_api_keys() {
-    let api_keys = api_keys_with_warp_credit_fallback_setting(None, true)
+    let api_keys = api_keys_with_warp_credit_fallback_setting(None, true, false)
         .expect("fallback setting should create ApiKeys");
 
     assert!(api_keys.allow_use_of_warp_credits);
+    assert!(!api_keys.skip_chatgpt_subscription);
     assert!(api_keys.anthropic.is_empty());
     assert!(api_keys.openai.is_empty());
     assert!(api_keys.google.is_empty());
@@ -90,20 +95,43 @@ fn api_keys_with_warp_credit_fallback_setting_preserves_existing_keys() {
     let api_keys = api_keys_with_warp_credit_fallback_setting(
         Some(api::request::settings::ApiKeys {
             anthropic: "anthropic-key".to_string(),
-            openai: String::new(),
-            google: String::new(),
-            open_router: String::new(),
-            grok_oauth_access_token: String::new(),
-            allow_use_of_warp_credits: false,
-            aws_credentials: None,
-            google_cloud_credentials: None,
+            ..Default::default()
         }),
         true,
+        false,
     )
     .expect("existing ApiKeys should be preserved");
 
     assert_eq!(api_keys.anthropic, "anthropic-key");
     assert!(api_keys.allow_use_of_warp_credits);
+    assert!(!api_keys.skip_chatgpt_subscription);
+}
+
+#[test]
+fn api_keys_skip_chatgpt_subscription_creates_api_keys_when_none_exist() {
+    let api_keys = api_keys_with_warp_credit_fallback_setting(None, false, true)
+        .expect("skipping the ChatGPT subscription should create ApiKeys");
+
+    assert!(api_keys.skip_chatgpt_subscription);
+    assert!(!api_keys.allow_use_of_warp_credits);
+    assert!(api_keys.openai.is_empty());
+}
+
+#[test]
+fn api_keys_skip_chatgpt_subscription_follows_conversation_flag_on_existing_keys() {
+    let existing = api::request::settings::ApiKeys {
+        openai: "openai-key".to_string(),
+        ..Default::default()
+    };
+
+    let skipped = api_keys_with_warp_credit_fallback_setting(Some(existing.clone()), false, true)
+        .expect("existing ApiKeys should be preserved");
+    assert!(skipped.skip_chatgpt_subscription);
+    assert_eq!(skipped.openai, "openai-key");
+
+    let not_skipped = api_keys_with_warp_credit_fallback_setting(Some(existing), false, false)
+        .expect("existing ApiKeys should be preserved");
+    assert!(!not_skipped.skip_chatgpt_subscription);
 }
 
 #[test]
@@ -121,8 +149,6 @@ fn supported_tools_include_orchestration_tools_when_orchestration_enabled() {
 
     assert!(supported_tools.contains(&api::ToolType::RunAgents));
     assert!(supported_tools.contains(&api::ToolType::SendMessageToAgent));
-    assert!(!supported_tools.contains(&api::ToolType::StartAgent));
-    assert!(!supported_tools.contains(&api::ToolType::StartAgentV2));
 }
 
 #[test]
@@ -132,8 +158,6 @@ fn supported_tools_omit_orchestration_tools_when_orchestration_disabled() {
 
     assert!(!supported_tools.contains(&api::ToolType::RunAgents));
     assert!(!supported_tools.contains(&api::ToolType::SendMessageToAgent));
-    assert!(!supported_tools.contains(&api::ToolType::StartAgent));
-    assert!(!supported_tools.contains(&api::ToolType::StartAgentV2));
 }
 #[test]
 fn supported_tools_omits_ask_user_question_when_disabled() {
@@ -203,4 +227,34 @@ fn remote_supported_tools_omit_search_codebase_when_remote_is_not_connected() {
 
     assert!(!supported_tools.contains(&api::ToolType::SearchCodebase));
     assert!(!supported_cli_agent_tools.contains(&api::ToolType::SearchCodebase));
+}
+
+#[test]
+fn supported_tools_gate_narration_behind_feature_flag_and_cloud_run() {
+    let _cu = FeatureFlag::AgentModeComputerUse.override_enabled(true);
+    let _rec = FeatureFlag::VideoRecording.override_enabled(true);
+    let _win_rec = FeatureFlag::WindowsVideoRecording.override_enabled(true);
+
+    let mut params = request_params_with_ask_user_question_enabled(false);
+    params.computer_use_enabled = true;
+    params.ambient_agent_task_id = Some("0195f7a4-5c3e-7000-8000-000000000001".parse().unwrap());
+
+    {
+        let _narration = FeatureFlag::ComputerUseNarration.override_enabled(false);
+        let tools = get_supported_tools(&params);
+        assert!(tools.contains(&api::ToolType::StartRecording));
+        assert!(tools.contains(&api::ToolType::StopRecording));
+        assert!(!tools.contains(&api::ToolType::Narrate));
+    }
+
+    {
+        let _narration = FeatureFlag::ComputerUseNarration.override_enabled(true);
+        let tools = get_supported_tools(&params);
+        assert!(tools.contains(&api::ToolType::Narrate));
+
+        params.ambient_agent_task_id = None;
+        let local_tools = get_supported_tools(&params);
+        assert!(local_tools.contains(&api::ToolType::StartRecording));
+        assert!(!local_tools.contains(&api::ToolType::Narrate));
+    }
 }

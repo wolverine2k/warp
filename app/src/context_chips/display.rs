@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use warp_core::features::FeatureFlag;
+use ai::document::{AIDocumentId, AIDocumentVersion};
+use warp_features::FeatureFlag;
 use warpui::elements::{
     ChildView, Clipped, Container, CrossAxisAlignment, Element, Flex, MainAxisAlignment,
     MainAxisSize, ParentElement, Wrap,
@@ -13,13 +14,12 @@ use warpui::{
 
 use super::display_chip::{DisplayChip, DisplayChipConfig, PromptDisplayChipEvent};
 use super::prompt_type::PromptType;
-use super::{git_line_changes_from_chips, ChipResult, ContextChipKind};
+use super::{ChipResult, ContextChipKind, git_line_changes_from_chips};
 use crate::ai::blocklist::agent_view::AgentViewController;
 use crate::ai::blocklist::{
     BlocklistAIContextModel, BlocklistAIHistoryEvent, BlocklistAIHistoryModel,
     BlocklistAIInputEvent, BlocklistAIInputModel,
 };
-use crate::ai::document::ai_document_model::{AIDocumentId, AIDocumentVersion};
 use crate::completer::SessionContext;
 use crate::context_chips::display_chip::{DisplayChipAction, PromptChipShellCommand};
 use crate::settings::InputSettings;
@@ -128,6 +128,7 @@ impl PromptDisplay {
             |me, _, event, ctx| {
                 if let BlocklistAIHistoryEvent::UpdatedTodoList {
                     terminal_surface_id,
+                    ..
                 } = event
                 {
                     if *terminal_surface_id != me.terminal_view_id {

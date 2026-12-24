@@ -20,11 +20,11 @@ use warpui::ui_components::button::ButtonVariant;
 use warpui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
 use warpui::{AppContext, Element, SingletonEntity, ViewContext, ViewHandle};
 
-use super::ai_page::{AISettingsPageAction, AISettingsPageView};
+use super::custom_ai_providers_page::{CustomAIProvidersPageAction, CustomAIProvidersPageView};
 use super::fetched_models_modal::FetchedModelsModalState;
 use super::settings_page::{build_sub_header, render_separator, SettingsWidget, HEADER_PADDING};
 use crate::ai::agent_providers::fetch_models::MAX_ENTRIES as FETCH_MODELS_MAX_ENTRIES;
-use crate::appearance::Appearance;
+use warp_core::ui::appearance::Appearance;
 use crate::editor::{
     EditorView, Event as EditorEvent, SingleLineEditorOptions, TextColors, TextOptions,
 };
@@ -42,7 +42,7 @@ const MODEL_ROW_GAP: f32 = 6.0;
 // ---------------------------------------------------------------------------
 
 /// Visual state of the per-provider "Test connection" button. Keyed by
-/// `AgentProvider.id` on `AISettingsPageView.agent_provider_probe_states`.
+/// `AgentProvider.id` on `CustomAIProvidersPageView.agent_provider_probe_states`.
 /// Reset to `Idle` when the user edits the provider's base URL, API key,
 /// or api_type — a stale `Ok` would lie about the post-edit config.
 #[derive(Debug, Clone, Default)]
@@ -155,7 +155,7 @@ pub(super) struct AgentProvidersWidget {
     /// configured providers × models, plus a "Use conversation model"
     /// default. Rebuilt alongside the widget whenever provider config
     /// changes (Add/Remove provider triggers `build_page` → `new`).
-    compaction_dropdown: ViewHandle<Dropdown<AISettingsPageAction>>,
+    compaction_dropdown: ViewHandle<Dropdown<CustomAIProvidersPageAction>>,
 }
 
 /// Mouse-state handles for the "Fetched models" modal. `row_states` is
@@ -171,7 +171,7 @@ struct FetchModalHandles {
 }
 
 impl FetchModalHandles {
-    fn new(ctx: &mut ViewContext<AISettingsPageView>) -> Self {
+    fn new(ctx: &mut ViewContext<CustomAIProvidersPageView>) -> Self {
         let search_editor = ctx.add_typed_action_view(|ctx| {
             let appearance = Appearance::handle(ctx).as_ref(ctx);
             let options = single_line_editor_options(appearance, false);
@@ -183,7 +183,7 @@ impl FetchModalHandles {
             if matches!(event, EditorEvent::Edited(_)) {
                 let text = editor.as_ref(ctx).buffer_text(ctx);
                 ctx.dispatch_typed_action_deferred(
-                    AISettingsPageAction::SetFetchedModelsModalSearch { text },
+                    CustomAIProvidersPageAction::SetFetchedModelsModalSearch { text },
                 );
             }
         });
@@ -214,7 +214,7 @@ struct CatalogModalHandles {
 }
 
 impl CatalogModalHandles {
-    fn new(ctx: &mut ViewContext<AISettingsPageView>) -> Self {
+    fn new(ctx: &mut ViewContext<CustomAIProvidersPageView>) -> Self {
         let search_editor = ctx.add_typed_action_view(|ctx| {
             let appearance = Appearance::handle(ctx).as_ref(ctx);
             let options = single_line_editor_options(appearance, false);
@@ -225,7 +225,7 @@ impl CatalogModalHandles {
         ctx.subscribe_to_view(&search_editor, move |_, editor, event, ctx| {
             if matches!(event, EditorEvent::Edited(_)) {
                 let text = editor.as_ref(ctx).buffer_text(ctx);
-                ctx.dispatch_typed_action_deferred(AISettingsPageAction::SetCatalogModalSearch {
+                ctx.dispatch_typed_action_deferred(CustomAIProvidersPageAction::SetCatalogModalSearch {
                     text,
                 });
             }
@@ -243,7 +243,7 @@ impl CatalogModalHandles {
 }
 
 impl AgentProvidersWidget {
-    pub(super) fn new(ctx: &mut ViewContext<AISettingsPageView>) -> Self {
+    pub(super) fn new(ctx: &mut ViewContext<CustomAIProvidersPageView>) -> Self {
         let providers = AISettings::as_ref(ctx).agent_providers.value().clone();
         let cards: Vec<ProviderCardHandles> = providers
             .iter()
@@ -257,7 +257,7 @@ impl AgentProvidersWidget {
         // are warm by the time the user clicks "+ Add Model". LoadCatalog is
         // idempotent against a warm cache so re-builds (e.g. after Add/Remove
         // provider) don't refetch.
-        ctx.dispatch_typed_action_deferred(AISettingsPageAction::LoadCatalog);
+        ctx.dispatch_typed_action_deferred(CustomAIProvidersPageAction::LoadCatalog);
 
         // Phase 4d. Build the compaction/summarization model dropdown.
         let compaction_dropdown = Self::build_compaction_dropdown(&providers, ctx);
@@ -278,18 +278,18 @@ impl AgentProvidersWidget {
     /// config changes (Add/Remove provider → `build_page` → `new`).
     fn build_compaction_dropdown(
         providers: &[AgentProvider],
-        ctx: &mut ViewContext<AISettingsPageView>,
-    ) -> ViewHandle<Dropdown<AISettingsPageAction>> {
+        ctx: &mut ViewContext<CustomAIProvidersPageView>,
+    ) -> ViewHandle<Dropdown<CustomAIProvidersPageAction>> {
         let ai_settings = AISettings::as_ref(ctx);
         let current_provider_id = ai_settings.byop_compaction_model_provider_id.to_string();
         let current_model_id = ai_settings.byop_compaction_model_id.to_string();
 
-        let mut items: Vec<DropdownItem<AISettingsPageAction>> = Vec::new();
+        let mut items: Vec<DropdownItem<CustomAIProvidersPageAction>> = Vec::new();
 
         // Default entry — clear to "use conversation model".
         items.push(DropdownItem::new(
             "Use conversation model",
-            AISettingsPageAction::SetCompactionModel {
+            CustomAIProvidersPageAction::SetCompactionModel {
                 provider_id: String::new(),
                 model_id: String::new(),
             },
@@ -304,7 +304,7 @@ impl AgentProvidersWidget {
                 } else {
                     format!("{} / {}", provider.name, model.name)
                 };
-                let action = AISettingsPageAction::SetCompactionModel {
+                let action = CustomAIProvidersPageAction::SetCompactionModel {
                     provider_id: provider.id.clone(),
                     model_id: model.id.clone(),
                 };
@@ -332,7 +332,7 @@ impl AgentProvidersWidget {
     fn build_provider_card(
         provider: &AgentProvider,
         provider_index: usize,
-        ctx: &mut ViewContext<AISettingsPageView>,
+        ctx: &mut ViewContext<CustomAIProvidersPageView>,
     ) -> ProviderCardHandles {
         // Name editor
         let initial_name = provider.name.clone();
@@ -349,7 +349,7 @@ impl AgentProvidersWidget {
         ctx.subscribe_to_view(&name_editor, move |_, editor, event, ctx| {
             if matches!(event, EditorEvent::Blurred | EditorEvent::Enter) {
                 let buffer_text = editor.as_ref(ctx).buffer_text(ctx);
-                ctx.dispatch_typed_action_deferred(AISettingsPageAction::UpdateAgentProviderName {
+                ctx.dispatch_typed_action_deferred(CustomAIProvidersPageAction::UpdateAgentProviderName {
                     provider_index,
                     name: buffer_text,
                 });
@@ -372,7 +372,7 @@ impl AgentProvidersWidget {
             if matches!(event, EditorEvent::Blurred | EditorEvent::Enter) {
                 let buffer_text = editor.as_ref(ctx).buffer_text(ctx);
                 ctx.dispatch_typed_action_deferred(
-                    AISettingsPageAction::UpdateAgentProviderBaseUrl {
+                    CustomAIProvidersPageAction::UpdateAgentProviderBaseUrl {
                         provider_index,
                         base_url: buffer_text,
                     },
@@ -399,7 +399,7 @@ impl AgentProvidersWidget {
             if matches!(event, EditorEvent::Blurred | EditorEvent::Enter) {
                 let buffer_text = editor.as_ref(ctx).buffer_text(ctx);
                 ctx.dispatch_typed_action_deferred(
-                    AISettingsPageAction::UpdateAgentProviderApiKey {
+                    CustomAIProvidersPageAction::UpdateAgentProviderApiKey {
                         provider_index,
                         api_key: buffer_text,
                     },
@@ -439,7 +439,7 @@ impl AgentProvidersWidget {
             if matches!(event, EditorEvent::Blurred | EditorEvent::Enter) {
                 let buffer_text = editor.as_ref(ctx).buffer_text(ctx);
                 ctx.dispatch_typed_action_deferred(
-                    AISettingsPageAction::SetAgentProviderRemoteSecretName {
+                    CustomAIProvidersPageAction::SetAgentProviderRemoteSecretName {
                         provider_index,
                         name: buffer_text,
                     },
@@ -468,7 +468,7 @@ impl AgentProvidersWidget {
         provider_index: usize,
         model_index: usize,
         model: &AgentProviderModel,
-        ctx: &mut ViewContext<AISettingsPageView>,
+        ctx: &mut ViewContext<CustomAIProvidersPageView>,
     ) -> ModelRowHandles {
         // Name editor
         let initial_name = model.name.clone();
@@ -486,7 +486,7 @@ impl AgentProvidersWidget {
             if matches!(event, EditorEvent::Blurred | EditorEvent::Enter) {
                 let buffer_text = editor.as_ref(ctx).buffer_text(ctx);
                 ctx.dispatch_typed_action_deferred(
-                    AISettingsPageAction::UpdateAgentProviderModelName {
+                    CustomAIProvidersPageAction::UpdateAgentProviderModelName {
                         provider_index,
                         model_index,
                         name: buffer_text,
@@ -511,7 +511,7 @@ impl AgentProvidersWidget {
             if matches!(event, EditorEvent::Blurred | EditorEvent::Enter) {
                 let buffer_text = editor.as_ref(ctx).buffer_text(ctx);
                 ctx.dispatch_typed_action_deferred(
-                    AISettingsPageAction::UpdateAgentProviderModelId {
+                    CustomAIProvidersPageAction::UpdateAgentProviderModelId {
                         provider_index,
                         model_index,
                         id: buffer_text,
@@ -541,7 +541,7 @@ impl AgentProvidersWidget {
                 let buffer_text = editor.as_ref(ctx).buffer_text(ctx);
                 let value = parse_token_count(&buffer_text);
                 ctx.dispatch_typed_action_deferred(
-                    AISettingsPageAction::UpdateAgentProviderModelContextWindow {
+                    CustomAIProvidersPageAction::UpdateAgentProviderModelContextWindow {
                         provider_index,
                         model_index,
                         context_window: value,
@@ -582,7 +582,7 @@ impl AgentProvidersWidget {
         mouse_state: MouseStateHandle,
         current: Option<bool>,
         resolved: bool,
-        action: AISettingsPageAction,
+        action: CustomAIProvidersPageAction,
         appearance: &Appearance,
     ) -> Box<dyn Element> {
         let label = match current {
@@ -602,7 +602,7 @@ impl AgentProvidersWidget {
     fn render_card_button(
         label: impl Into<String>,
         mouse_state: MouseStateHandle,
-        action: AISettingsPageAction,
+        action: CustomAIProvidersPageAction,
         appearance: &Appearance,
     ) -> Box<dyn Element> {
         appearance
@@ -656,7 +656,7 @@ impl AgentProvidersWidget {
         let toggle_button = Self::render_card_button(
             label_text.to_string(),
             card.orchestration_toggle_state.clone(),
-            AISettingsPageAction::ToggleAgentProviderOrchestrationAvailability { provider_index },
+            CustomAIProvidersPageAction::ToggleAgentProviderOrchestrationAvailability { provider_index },
             appearance,
         );
 
@@ -694,7 +694,7 @@ impl AgentProvidersWidget {
         let auto_create_button = Self::render_card_button(
             "Auto-create".to_string(),
             card.auto_create_secret_button_state.clone(),
-            AISettingsPageAction::AutoCreateAgentProviderManagedSecret { provider_index },
+            CustomAIProvidersPageAction::AutoCreateAgentProviderManagedSecret { provider_index },
             appearance,
         );
 
@@ -761,7 +761,7 @@ impl AgentProvidersWidget {
             let chip = Self::render_card_button(
                 label,
                 state,
-                AISettingsPageAction::UpdateAgentProviderApiType {
+                CustomAIProvidersPageAction::UpdateAgentProviderApiType {
                     provider_index,
                     api_type: variant,
                 },
@@ -908,7 +908,7 @@ impl AgentProvidersWidget {
                 Self::render_card_button(
                     row_label,
                     mouse_state,
-                    AISettingsPageAction::ToggleFetchedModelInModal {
+                    CustomAIProvidersPageAction::ToggleFetchedModelInModal {
                         model_id,
                         checked: !is_checked,
                     },
@@ -923,26 +923,26 @@ impl AgentProvidersWidget {
         let select_all_button = Self::render_card_button(
             "Select all",
             self.fetch_modal.select_all_state.clone(),
-            AISettingsPageAction::SetAllFetchedModelsChecked { checked: true },
+            CustomAIProvidersPageAction::SetAllFetchedModelsChecked { checked: true },
             appearance,
         );
         let select_none_button = Self::render_card_button(
             "Select none",
             self.fetch_modal.select_none_state.clone(),
-            AISettingsPageAction::SetAllFetchedModelsChecked { checked: false },
+            CustomAIProvidersPageAction::SetAllFetchedModelsChecked { checked: false },
             appearance,
         );
         let cancel_button = Self::render_card_button(
             "Cancel",
             self.fetch_modal.cancel_state.clone(),
-            AISettingsPageAction::CancelFetchedAgentProviderModelsModal,
+            CustomAIProvidersPageAction::CancelFetchedAgentProviderModelsModal,
             appearance,
         );
         let commit_label = format!("Add {} models", modal.checked.len());
         let commit_button = Self::render_card_button(
             commit_label,
             self.fetch_modal.commit_state.clone(),
-            AISettingsPageAction::CommitFetchedAgentProviderModels {
+            CustomAIProvidersPageAction::CommitFetchedAgentProviderModels {
                 provider_index: modal.provider_index,
             },
             appearance,
@@ -1033,7 +1033,7 @@ impl AgentProvidersWidget {
             Self::render_card_button(
                 format!("{prefix}{label}"),
                 state,
-                AISettingsPageAction::SetCatalogModalFilter { filter },
+                CustomAIProvidersPageAction::SetCatalogModalFilter { filter },
                 appearance,
             )
         };
@@ -1059,7 +1059,7 @@ impl AgentProvidersWidget {
                 Container::new(Self::render_card_button(
                     "Refresh",
                     self.catalog_modal.refresh_state.clone(),
-                    AISettingsPageAction::RefreshCatalog,
+                    CustomAIProvidersPageAction::RefreshCatalog,
                     appearance,
                 ))
                 .with_margin_left(12.)
@@ -1143,7 +1143,7 @@ impl AgentProvidersWidget {
                 Self::render_card_button(
                     label,
                     state,
-                    AISettingsPageAction::ToggleCatalogModelInModal {
+                    CustomAIProvidersPageAction::ToggleCatalogModelInModal {
                         model_id,
                         checked: !is_checked,
                     },
@@ -1158,14 +1158,14 @@ impl AgentProvidersWidget {
         let cancel_button = Self::render_card_button(
             "Cancel",
             self.catalog_modal.cancel_state.clone(),
-            AISettingsPageAction::CloseCatalogModal,
+            CustomAIProvidersPageAction::CloseCatalogModal,
             appearance,
         );
         let commit_label = format!("Add {} models", modal.checked.len());
         let commit_button = Self::render_card_button(
             commit_label,
             self.catalog_modal.commit_state.clone(),
-            AISettingsPageAction::CommitCatalogModelsFromModal {
+            CustomAIProvidersPageAction::CommitCatalogModelsFromModal {
                 provider_index: modal.provider_index,
             },
             appearance,
@@ -1193,7 +1193,7 @@ impl AgentProvidersWidget {
         model_index: usize,
         model: &AgentProviderModel,
         row: &ModelRowHandles,
-        view: &AISettingsPageView,
+        view: &CustomAIProvidersPageView,
         appearance: &Appearance,
         label_color: warp_core::ui::theme::Fill,
     ) -> Box<dyn Element> {
@@ -1210,7 +1210,7 @@ impl AgentProvidersWidget {
         let tool_chip = Self::render_card_button(
             tool_label,
             row.tool_call_chip_state.clone(),
-            AISettingsPageAction::ToggleAgentProviderModelToolCall {
+            CustomAIProvidersPageAction::ToggleAgentProviderModelToolCall {
                 provider_index,
                 model_index,
             },
@@ -1241,7 +1241,7 @@ impl AgentProvidersWidget {
             row.capability_chip_states[0].clone(),
             model.image,
             resolved_image,
-            AISettingsPageAction::ToggleAgentProviderModelImage {
+            CustomAIProvidersPageAction::ToggleAgentProviderModelImage {
                 provider_index,
                 model_index,
             },
@@ -1252,7 +1252,7 @@ impl AgentProvidersWidget {
             row.capability_chip_states[1].clone(),
             model.pdf,
             resolved_pdf,
-            AISettingsPageAction::ToggleAgentProviderModelPdf {
+            CustomAIProvidersPageAction::ToggleAgentProviderModelPdf {
                 provider_index,
                 model_index,
             },
@@ -1263,7 +1263,7 @@ impl AgentProvidersWidget {
             row.capability_chip_states[2].clone(),
             model.audio,
             resolved_audio,
-            AISettingsPageAction::ToggleAgentProviderModelAudio {
+            CustomAIProvidersPageAction::ToggleAgentProviderModelAudio {
                 provider_index,
                 model_index,
             },
@@ -1276,7 +1276,7 @@ impl AgentProvidersWidget {
         let remove_button = Self::render_card_button(
             "\u{00d7} Remove model",
             row.remove_button_state.clone(),
-            AISettingsPageAction::RemoveAgentProviderModel {
+            CustomAIProvidersPageAction::RemoveAgentProviderModel {
                 provider_index,
                 model_index,
             },
@@ -1361,7 +1361,7 @@ impl AgentProvidersWidget {
             let chip = Self::render_card_button(
                 format!("+ {}", c.name),
                 row.quick_add_chip_states[i].clone(),
-                AISettingsPageAction::QuickAddCatalogModel {
+                CustomAIProvidersPageAction::QuickAddCatalogModel {
                     provider_index,
                     catalog_model_id: c.id.clone(),
                 },
@@ -1385,7 +1385,7 @@ impl AgentProvidersWidget {
         &self,
         provider: &AgentProvider,
         provider_index: usize,
-        view: &AISettingsPageView,
+        view: &CustomAIProvidersPageView,
         appearance: &Appearance,
         app: &AppContext,
     ) -> Box<dyn Element> {
@@ -1438,7 +1438,7 @@ impl AgentProvidersWidget {
 
         // ---- Orchestration opt-in (Phase 5b, gated on LocalLlmProvider) ----
         let orchestration_toggle =
-            if warp_core::features::FeatureFlag::LocalLlmProvider.is_enabled() {
+            if warp_features::FeatureFlag::LocalLlmProvider.is_enabled() {
                 Some(Self::render_orchestration_toggle(
                     provider,
                     provider_index,
@@ -1535,12 +1535,12 @@ impl AgentProvidersWidget {
         let add_model_button = Self::render_card_button(
             "+ Add Model",
             card.add_model_button_state.clone(),
-            AISettingsPageAction::AddAgentProviderModel { provider_index },
+            CustomAIProvidersPageAction::AddAgentProviderModel { provider_index },
             appearance,
         );
         // Phase 2: per-provider probe state drives the button label.
         // Reset to Idle when the user edits base_url / api_key / api_type
-        // (see the corresponding action handlers in ai_page.rs).
+        // (see the corresponding action handlers in custom_ai_providers_page.rs).
         let probe_label = view
             .agent_provider_probe_states
             .borrow()
@@ -1551,7 +1551,7 @@ impl AgentProvidersWidget {
         let test_connection_button = Self::render_card_button(
             probe_label,
             card.test_connection_button_state.clone(),
-            AISettingsPageAction::TestAgentProviderConnection { provider_index },
+            CustomAIProvidersPageAction::TestAgentProviderConnection { provider_index },
             appearance,
         );
         // Phase 4a. Tri-state label: Fetching… while in-flight, "Failed" if
@@ -1577,7 +1577,7 @@ impl AgentProvidersWidget {
         let fetch_models_button = Self::render_card_button(
             fetch_models_label,
             card.fetch_models_button_state.clone(),
-            AISettingsPageAction::FetchAgentProviderModels {
+            CustomAIProvidersPageAction::FetchAgentProviderModels {
                 provider_index,
                 query: String::new(),
             },
@@ -1586,13 +1586,13 @@ impl AgentProvidersWidget {
         let browse_catalog_button = Self::render_card_button(
             "Browse catalog",
             card.browse_catalog_button_state.clone(),
-            AISettingsPageAction::OpenCatalogModal { provider_index },
+            CustomAIProvidersPageAction::OpenCatalogModal { provider_index },
             appearance,
         );
         let remove_button = Self::render_card_button(
             "Remove",
             card.remove_button_state.clone(),
-            AISettingsPageAction::RemoveAgentProvider { provider_index },
+            CustomAIProvidersPageAction::RemoveAgentProvider { provider_index },
             appearance,
         );
 
@@ -1638,7 +1638,7 @@ impl AgentProvidersWidget {
         }
 
         // ---- Remote managed secret (Phase 5d, gated on toggle + reachability) ----
-        let remote_secret_field = if warp_core::features::FeatureFlag::LocalLlmProvider.is_enabled()
+        let remote_secret_field = if warp_features::FeatureFlag::LocalLlmProvider.is_enabled()
             && provider.available_for_orchestration
             && crate::ai::byop_orchestration_filter::base_url_reachable_from_remote(
                 &provider.base_url,
@@ -1679,14 +1679,14 @@ impl AgentProvidersWidget {
 }
 
 impl SettingsWidget for AgentProvidersWidget {
-    type View = AISettingsPageView;
+    type View = CustomAIProvidersPageView;
 
     fn search_terms(&self) -> &str {
         "local llm provider custom ollama lm studio vllm openai compatible api key bearer token endpoint agent providers"
     }
 
     fn should_render(&self, _app: &AppContext) -> bool {
-        warp_core::features::FeatureFlag::LocalLlmProvider.is_enabled()
+        warp_features::FeatureFlag::LocalLlmProvider.is_enabled()
     }
 
     fn render(
@@ -1710,7 +1710,7 @@ impl SettingsWidget for AgentProvidersWidget {
         let header_add_button = Self::render_card_button(
             "+ Add Provider",
             self.add_button_state.clone(),
-            AISettingsPageAction::AddAgentProvider,
+            CustomAIProvidersPageAction::AddAgentProvider,
             appearance,
         );
 

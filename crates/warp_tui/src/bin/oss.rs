@@ -7,8 +7,8 @@
 //! attribute and embeds no `Info.plist`.
 
 use anyhow::Result;
-use warp_core::channel::{Channel, ChannelConfig, ChannelState, OzConfig, WarpServerConfig};
 use warp_core::AppId;
+use warp_core::channel::{Channel, ChannelConfig, ChannelState, OzConfig, WarpServerConfig};
 
 fn main() -> Result<()> {
     let mut state = ChannelState::new(
@@ -25,7 +25,7 @@ fn main() -> Result<()> {
         },
     );
     if cfg!(debug_assertions) {
-        state = state.with_additional_features(warp_core::features::DEBUG_FLAGS);
+        state = state.with_additional_features(warp_features::DEBUG_FLAGS);
     }
     ChannelState::set(state);
 

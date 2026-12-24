@@ -1,7 +1,6 @@
+use cloud_objects::ids::ServerId;
+use warp_core::channel::ChannelState;
 use warpui::AppContext;
-
-use crate::channel::ChannelState;
-use crate::server::ids::ServerId;
 
 /// Shared admin panel actions and utilities for settings views
 pub struct AdminActions;
@@ -12,9 +11,18 @@ impl AdminActions {
         format!("{}/admin/{}", ChannelState::server_root_url(), team_uid)
     }
 
+    pub fn admin_panel_link_for_workspace() -> String {
+        format!("{}/admin", ChannelState::server_root_url())
+    }
+
     /// Open the admin panel for a specific team
     pub fn open_admin_panel(team_uid: ServerId, ctx: &mut AppContext) {
         let url = Self::admin_panel_link_for_team(team_uid);
+        ctx.open_url(&url);
+    }
+
+    pub fn open_workspace_admin_panel(ctx: &mut AppContext) {
+        let url = Self::admin_panel_link_for_workspace();
         ctx.open_url(&url);
     }
 

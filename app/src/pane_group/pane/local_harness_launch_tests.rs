@@ -3,9 +3,12 @@ use std::ffi::OsString;
 use std::fs;
 use std::sync::Arc;
 
+use cloud_object_models::HarnessConfig;
+use cloud_objects::ids::ServerId;
 use tempfile::TempDir;
 use warp_cli::agent::Harness;
-use warp_core::features::FeatureFlag;
+use warp_features::FeatureFlag;
+use warp_terminal::shell::ShellType;
 
 use super::{
     build_local_claude_child_command, build_local_codex_child_command,
@@ -15,10 +18,11 @@ use super::{
 };
 use crate::ai::agent_sdk::driver::harness::gemini::GeminiByopConfig;
 use crate::ai::agent_sdk::driver::OZ_MESSAGE_LISTENER_MANAGED_EXTERNALLY_ENV;
-use crate::ai::ambient_agents::task::{normalize_orchestrator_agent_name, HarnessConfig};
+use crate::ai::ambient_agents::task::normalize_orchestrator_agent_name;
 use crate::ai::local_harness_setup::LOCAL_CODEX_HARNESS_DISABLED_MESSAGE;
 use crate::server::server_api::ai::MockAIClient;
-use crate::terminal::shell::ShellType;
+use crate::server::team_scope::RequestTeamScope;
+use crate::workspaces::user_workspaces::{TeamContextForOperation, TeamlessScopeForTest};
 
 struct EnvVarGuard {
     key: &'static str,
@@ -44,7 +48,8 @@ fn local_claude_child_prompt_includes_oz_cli_messaging_instructions() {
 impl EnvVarGuard {
     fn set(key: &'static str, value: impl Into<OsString>) -> Self {
         let original = std::env::var_os(key);
-        std::env::set_var(key, value.into());
+        // TODO: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var(key, value.into()) };
         Self { key, original }
     }
 }
@@ -52,9 +57,11 @@ impl EnvVarGuard {
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
         if let Some(original) = &self.original {
-            std::env::set_var(self.key, original);
+            // TODO: Audit that the environment access only happens in single-threaded code.
+            unsafe { std::env::set_var(self.key, original) };
         } else {
-            std::env::remove_var(self.key);
+            // TODO: Audit that the environment access only happens in single-threaded code.
+            unsafe { std::env::remove_var(self.key) };
         }
     }
 }
@@ -84,6 +91,9 @@ fn write_fake_cli(bin_dir: &std::path::Path, name: &str) {
     }
 }
 
+fn teamless_request_scope() -> RequestTeamScope {
+    RequestTeamScope::from_scope(&TeamlessScopeForTest)
+}
 #[test]
 fn normalize_local_child_harness_accepts_supported_aliases() {
     assert_eq!(
@@ -177,7 +187,7 @@ fn local_child_task_config_records_supported_third_party_harnesses() {
     for harness in [Harness::Claude, Harness::OpenCode, Harness::Codex] {
         assert_eq!(
             local_child_task_config(harness, None),
-            Some(crate::ai::ambient_agents::task::AgentConfigSnapshot {
+            Some(cloud_object_models::AgentConfigSnapshot {
                 harness: Some(HarnessConfig::from_harness_type(harness)),
                 ..Default::default()
             }),
@@ -190,7 +200,7 @@ fn local_child_task_config_stamps_orchestrator_name() {
     for harness in [Harness::Claude, Harness::OpenCode, Harness::Codex] {
         assert_eq!(
             local_child_task_config(harness, Some("frontend-tests".to_string())),
-            Some(crate::ai::ambient_agents::task::AgentConfigSnapshot {
+            Some(cloud_object_models::AgentConfigSnapshot {
                 name: Some("frontend-tests".to_string()),
                 harness: Some(HarnessConfig::from_harness_type(harness)),
                 ..Default::default()
@@ -203,7 +213,7 @@ fn local_child_task_config_stamps_orchestrator_name() {
 fn local_child_task_config_trims_whitespace_only_name() {
     assert_eq!(
         local_child_task_config(Harness::Claude, Some("  frontend-tests  ".to_string())),
-        Some(crate::ai::ambient_agents::task::AgentConfigSnapshot {
+        Some(cloud_object_models::AgentConfigSnapshot {
             name: Some("frontend-tests".to_string()),
             harness: Some(HarnessConfig::from_harness_type(Harness::Claude)),
             ..Default::default()
@@ -211,7 +221,7 @@ fn local_child_task_config_trims_whitespace_only_name() {
     );
     assert_eq!(
         local_child_task_config(Harness::Claude, Some("   ".to_string())),
-        Some(crate::ai::ambient_agents::task::AgentConfigSnapshot {
+        Some(cloud_object_models::AgentConfigSnapshot {
             name: None,
             harness: Some(HarnessConfig::from_harness_type(Harness::Claude)),
             ..Default::default()
@@ -261,11 +271,13 @@ async fn prepare_local_codex_child_launch_rejects_without_rewriting_global_codex
         None,
         Some("parent-run".to_string()),
         None,
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         HashMap::new(),
         None,
+        teamless_request_scope(),
     )
     .await;
 
@@ -293,7 +305,7 @@ async fn prepare_local_codex_child_launch_succeeds_when_testing_flag_is_enabled(
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let prepared = prepare_local_harness_child_launch(
         "hello world".to_string(),
@@ -301,11 +313,13 @@ async fn prepare_local_codex_child_launch_succeeds_when_testing_flag_is_enabled(
         Some("ignored-model".to_string()),
         Some("parent-run".to_string()),
         None,
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         HashMap::new(),
         None,
+        teamless_request_scope(),
     )
     .await
     .unwrap();
@@ -314,16 +328,18 @@ async fn prepare_local_codex_child_launch_succeeds_when_testing_flag_is_enabled(
         prepared.command,
         "codex --dangerously-bypass-approvals-and-sandbox 'hello world'"
     );
-    assert!(!prepared
-        .env_vars
-        .contains_key(&OsString::from("ANTHROPIC_MODEL")));
+    assert!(
+        !prepared
+            .env_vars
+            .contains_key(&OsString::from("ANTHROPIC_MODEL"))
+    );
     assert_eq!(prepared.run_id, "550e8400-e29b-41d4-a716-446655440000");
     assert!(!fake_home.path().join(".codex").exists());
 }
 
 #[tokio::test]
 #[serial_test::serial]
-async fn prepare_local_claude_child_merges_anthropic_model_env_var() {
+async fn prepare_local_claude_child_propagates_scope_and_merges_model_env_var() {
     let fake_home = TempDir::new().unwrap();
     let fake_bin_dir = TempDir::new().unwrap();
     let working_dir = fake_home.path().join("workspace");
@@ -336,12 +352,14 @@ async fn prepare_local_claude_child_merges_anthropic_model_env_var() {
         fake_home.path().join(".claude").as_os_str().to_os_string(),
     );
     let _path = EnvVarGuard::set("PATH", fake_bin_dir.path().as_os_str().to_os_string());
+    let team_uid = ServerId::from(7);
 
     let mut ai_client = MockAIClient::new();
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .withf(move |_, _, _, _, _, scope| scope.team_uid() == Some(team_uid))
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let prepared = prepare_local_harness_child_launch(
         "hello world".to_string(),
@@ -349,11 +367,13 @@ async fn prepare_local_claude_child_merges_anthropic_model_env_var() {
         Some("opus".to_string()),
         Some("parent-run".to_string()),
         None,
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         HashMap::new(),
         None,
+        RequestTeamScope::from_scope(&TeamContextForOperation::new_for_test(team_uid)),
     )
     .await
     .unwrap();
@@ -362,15 +382,21 @@ async fn prepare_local_claude_child_merges_anthropic_model_env_var() {
         prepared.env_vars.get(&OsString::from("ANTHROPIC_MODEL")),
         Some(&OsString::from("opus"))
     );
-    assert!(!prepared
-        .env_vars
-        .contains_key(&OsString::from(OZ_MESSAGE_LISTENER_MANAGED_EXTERNALLY_ENV)));
-    assert!(!prepared
-        .env_vars
-        .contains_key(&OsString::from("OZ_PARENT_LISTENER_MANAGED_EXTERNALLY")));
-    assert!(prepared
-        .command
-        .contains("run message send --sender-run-id"));
+    assert!(
+        !prepared
+            .env_vars
+            .contains_key(&OsString::from(OZ_MESSAGE_LISTENER_MANAGED_EXTERNALLY_ENV))
+    );
+    assert!(
+        !prepared
+            .env_vars
+            .contains_key(&OsString::from("OZ_PARENT_LISTENER_MANAGED_EXTERNALLY"))
+    );
+    assert!(
+        prepared
+            .command
+            .contains("run message send --sender-run-id")
+    );
     assert!(prepared.command.contains("OZ_PARENT_RUN_ID"));
 }
 
@@ -394,7 +420,7 @@ async fn prepare_local_claude_child_no_anthropic_model_when_empty() {
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let prepared = prepare_local_harness_child_launch(
         "hello world".to_string(),
@@ -402,18 +428,22 @@ async fn prepare_local_claude_child_no_anthropic_model_when_empty() {
         None,
         Some("parent-run".to_string()),
         None,
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         HashMap::new(),
         None,
+        teamless_request_scope(),
     )
     .await
     .unwrap();
 
-    assert!(!prepared
-        .env_vars
-        .contains_key(&OsString::from("ANTHROPIC_MODEL")));
+    assert!(
+        !prepared
+            .env_vars
+            .contains_key(&OsString::from("ANTHROPIC_MODEL"))
+    );
 }
 
 #[tokio::test]
@@ -425,11 +455,13 @@ async fn prepare_local_harness_child_launch_rejects_disabled_codex_before_shell_
         None,
         Some("parent-run".to_string()),
         None,
+        HashMap::new(),
         None,
         None,
         ai_client,
         HashMap::new(),
         None,
+        teamless_request_scope(),
     )
     .await;
 
@@ -461,7 +493,7 @@ async fn prepare_local_harness_child_launch_merges_byop_env_into_env_vars() {
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let mut byop = HashMap::new();
     byop.insert(
@@ -479,11 +511,13 @@ async fn prepare_local_harness_child_launch_merges_byop_env_into_env_vars() {
         Some("byop:prov:claude-sonnet".to_string()),
         Some("parent-run-1".to_string()),
         Some("agent-a".to_string()),
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         byop,
         None,
+        teamless_request_scope(),
     )
     .await
     .unwrap();
@@ -518,7 +552,7 @@ async fn prepare_local_harness_child_launch_with_empty_byop_env_is_unchanged() {
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let prepared = prepare_local_harness_child_launch(
         "go".to_string(),
@@ -526,11 +560,13 @@ async fn prepare_local_harness_child_launch_with_empty_byop_env_is_unchanged() {
         None,
         Some("parent-run-1".to_string()),
         Some("agent-a".to_string()),
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         HashMap::new(),
         None,
+        teamless_request_scope(),
     )
     .await
     .unwrap();
@@ -572,7 +608,7 @@ async fn prepare_local_gemini_child_writes_byop_to_settings_json() {
     ai_client
         .expect_create_agent_task()
         .times(1)
-        .returning(|_, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
+        .returning(|_, _, _, _, _, _| Ok("550e8400-e29b-41d4-a716-446655440000".parse().unwrap()));
 
     let byop_config = GeminiByopConfig {
         api_key: "AIza-byop-test".to_string(),
@@ -585,11 +621,13 @@ async fn prepare_local_gemini_child_writes_byop_to_settings_json() {
         Some("byop:prov:gemini-2.5-pro".to_string()),
         Some("parent-run-1".to_string()),
         Some("agent-a".to_string()),
+        HashMap::new(),
         Some(ShellType::Zsh),
         Some(working_dir),
         Arc::new(ai_client),
         HashMap::new(),
         Some(byop_config),
+        teamless_request_scope(),
     )
     .await
     .unwrap();

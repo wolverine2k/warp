@@ -33,13 +33,14 @@ nld_heuristic_v1 = []
 nld_heuristic_v2 = []
 
 [dependencies]
+warp_errors.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 futures.workspace = true
-candle-core = { version = "0.9.2", optional = true }
-candle-nn = { version = "0.9.2", optional = true }
-candle-onnx = { version = "0.9.2", optional = true }
+candle-core = { version = "0.11.1", optional = true }
+candle-nn = { version = "0.11.1", optional = true }
+candle-onnx = { version = "0.11.1", optional = true }
 cfg-if.workspace = true
 itertools.workspace = true
 futures-lite.workspace = true

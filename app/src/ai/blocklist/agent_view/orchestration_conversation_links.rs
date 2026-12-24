@@ -1,7 +1,10 @@
+use ai_types::AIConversationId;
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::Vector2F;
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::Fill;
+use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
     ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Empty, Expanded, Flex, Hoverable,
     MainAxisSize, MouseStateHandle, ParentElement, Radius, Shrinkable, Text,
@@ -12,31 +15,14 @@ use warpui::platform::Cursor;
 use warpui::text_layout::ClipConfig;
 use warpui::{AppContext, Element, EntityId, EventContext, SingletonEntity};
 
-use crate::ai::agent::api::ServerConversationToken;
-use crate::ai::agent::conversation::{AIConversation, AIConversationId};
+use crate::ai::agent::conversation::AIConversation;
 use crate::ai::agent_conversations_model::entry::AgentConversationEntryId;
 use crate::ai::agent_conversations_model::{
     AgentConversationNavigationSubject, AgentConversationsModel,
 };
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::terminal::view::TerminalAction;
-use crate::ui_components::blended_colors;
-use crate::ui_components::icons::Icon;
 use crate::workspace::{RestoreConversationLayout, WorkspaceAction, WorkspaceRegistry};
-
-pub(crate) fn conversation_id_for_agent_id(
-    agent_id: &str,
-    app: &AppContext,
-) -> Option<AIConversationId> {
-    let history_model = BlocklistAIHistoryModel::as_ref(app);
-    history_model
-        .conversation_id_for_agent_id(agent_id)
-        .or_else(|| {
-            history_model.find_conversation_id_by_server_token(&ServerConversationToken::new(
-                agent_id.to_string(),
-            ))
-        })
-}
 
 /// True if the conversation is open in some other visible pane. Hidden
 /// child-agent panes are excluded so unopened children don't look
@@ -51,7 +37,10 @@ pub(crate) fn is_conversation_open_in_other_visible_view(
     else {
         return false;
     };
-    if owner == self_terminal_view_id {
+    if owner == self_terminal_view_id
+        || BlocklistAIHistoryModel::as_ref(app).active_conversation_id(owner)
+            != Some(conversation_id)
+    {
         return false;
     }
     pane_group_id_containing_terminal_view(owner, app).is_some()
@@ -69,10 +58,10 @@ pub(crate) fn pane_group_id_containing_terminal_view(
         for pane_group_handle in workspace.tab_views() {
             let pane_group = pane_group_handle.as_ref(app);
             for pane_id in pane_group.visible_pane_ids() {
-                if let Some(terminal_view) = pane_group.terminal_view_from_pane_id(pane_id, app) {
-                    if terminal_view.id() == terminal_view_id {
-                        return Some(pane_group_handle.id());
-                    }
+                if let Some(terminal_view) = pane_group.terminal_view_from_pane_id(pane_id, app)
+                    && terminal_view.id() == terminal_view_id
+                {
+                    return Some(pane_group_handle.id());
                 }
             }
         }
@@ -90,36 +79,35 @@ pub(crate) fn dispatch_focus_or_open_child_agent_pane(
 ) {
     if let Some(owner_view_id) =
         BlocklistAIHistoryModel::as_ref(app).terminal_surface_id_for_conversation(&conversation_id)
+        && owner_view_id != self_terminal_view_id
+        && BlocklistAIHistoryModel::as_ref(app).active_conversation_id(owner_view_id)
+            == Some(conversation_id)
+        && let Some(owner_pane_group_id) =
+            pane_group_id_containing_terminal_view(owner_view_id, app)
     {
-        if owner_view_id != self_terminal_view_id {
-            if let Some(owner_pane_group_id) =
-                pane_group_id_containing_terminal_view(owner_view_id, app)
-            {
-                let self_pane_group_id =
-                    pane_group_id_containing_terminal_view(self_terminal_view_id, app);
-                if Some(owner_pane_group_id) == self_pane_group_id {
-                    ctx.dispatch_typed_action(TerminalAction::RevealChildAgent { conversation_id });
-                } else {
-                    ctx.dispatch_typed_action(WorkspaceAction::FocusTerminalViewInWorkspace {
-                        terminal_view_id: owner_view_id,
-                    });
-                }
-                return;
-            }
+        let self_pane_group_id = pane_group_id_containing_terminal_view(self_terminal_view_id, app);
+        if Some(owner_pane_group_id) == self_pane_group_id {
+            ctx.dispatch_typed_action(TerminalAction::RevealChildAgent { conversation_id });
+        } else {
+            ctx.dispatch_typed_action(WorkspaceAction::FocusTerminalViewInWorkspace {
+                terminal_view_id: owner_view_id,
+            });
         }
+        return;
     }
     ctx.dispatch_typed_action(TerminalAction::OpenChildAgentInNewPane { conversation_id });
 }
 
+/// Thin wrapper over the history model's canonical parent resolution
+/// ([`BlocklistAIHistoryModel::resolved_parent_conversation_id_for_conversation`])
+/// so UI surfaces cannot drift from child indexing, breadcrumbs, or the
+/// orchestration root walk.
 pub(crate) fn parent_conversation_id(
     active_conversation: &AIConversation,
     app: &AppContext,
 ) -> Option<AIConversationId> {
-    active_conversation.parent_conversation_id().or_else(|| {
-        active_conversation
-            .parent_agent_id()
-            .and_then(|id| conversation_id_for_agent_id(id, app))
-    })
+    BlocklistAIHistoryModel::as_ref(app)
+        .resolved_parent_conversation_id_for_conversation(active_conversation)
 }
 
 pub(crate) fn conversation_navigation_action(
@@ -200,9 +188,9 @@ pub(crate) fn conversation_navigation_card_with_icon(
 
     let mut hoverable = Hoverable::new(mouse_state, move |hover_state| {
         let background = if hover_state.is_hovered() {
-            blended_colors::fg_overlay_2(theme)
+            internal_colors::fg_overlay_2(theme)
         } else {
-            blended_colors::fg_overlay_1(theme)
+            internal_colors::fg_overlay_1(theme)
         };
 
         let mut text_column = Flex::column().with_child(
@@ -217,7 +205,7 @@ pub(crate) fn conversation_navigation_card_with_icon(
                 weight: Bold,
                 ..Default::default()
             })
-            .with_color(blended_colors::text_main(
+            .with_color(internal_colors::text_main(
                 theme,
                 appearance.theme().background(),
             ))
@@ -232,7 +220,7 @@ pub(crate) fn conversation_navigation_card_with_icon(
                 )
                 .soft_wrap(false)
                 .with_clip(ClipConfig::ellipsis())
-                .with_color(blended_colors::text_sub(
+                .with_color(internal_colors::text_sub(
                     theme,
                     appearance.theme().background(),
                 ))
@@ -265,7 +253,7 @@ pub(crate) fn conversation_navigation_card_with_icon(
             Container::new(
                 ConstrainedBox::new(
                     Icon::ChevronRight
-                        .to_warpui_icon(blended_colors::text_sub(theme, theme.background()).into())
+                        .to_warpui_icon(internal_colors::text_sub(theme, theme.background()).into())
                         .finish(),
                 )
                 .with_height(20.)

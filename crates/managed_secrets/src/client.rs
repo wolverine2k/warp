@@ -6,7 +6,18 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use vec1::Vec1;
 use warp_graphql::managed_secrets::{ManagedSecret, ManagedSecretConfig, ManagedSecretType};
-pub use warp_graphql::queries::task_secrets::ManagedSecretValue;
+use warp_graphql::queries::task_secrets::ManagedSecretValue;
+
+pub struct TaskStartupSecrets {
+    pub secrets: HashMap<String, ManagedSecretValue>,
+    pub gateway: Option<warp_graphql::queries::task_secrets::TaskGatewayConfiguration>,
+}
+
+impl std::fmt::Debug for TaskStartupSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TaskStartupSecrets([redacted])")
+    }
+}
 
 /// An OIDC identity token issued for a task workload.
 #[derive(Debug, Clone)]
@@ -48,10 +59,16 @@ pub enum SecretOwner {
 #[cfg_attr(not(target_family = "wasm"), async_trait)]
 #[cfg_attr(target_family = "wasm", async_trait(?Send))]
 pub trait ManagedSecretsClient: 'static + Send + Sync {
-    async fn get_managed_secret_configs(&self) -> Result<ManagedSecretConfigs>;
+    type RequestScope: Send + Sync + 'static;
+
+    async fn get_managed_secret_configs(
+        &self,
+        request_scope: &Self::RequestScope,
+    ) -> Result<ManagedSecretConfigs>;
 
     async fn create_managed_secret(
         &self,
+        request_scope: &Self::RequestScope,
         owner: SecretOwner,
         name: String,
         secret_type: ManagedSecretType,
@@ -59,22 +76,32 @@ pub trait ManagedSecretsClient: 'static + Send + Sync {
         description: Option<String>,
     ) -> Result<ManagedSecret>;
 
-    async fn delete_managed_secret(&self, owner: SecretOwner, name: String) -> Result<()>;
+    async fn delete_managed_secret(
+        &self,
+        request_scope: &Self::RequestScope,
+        owner: SecretOwner,
+        name: String,
+    ) -> Result<()>;
 
     async fn update_managed_secret(
         &self,
+        request_scope: &Self::RequestScope,
         owner: SecretOwner,
         name: String,
         encrypted_value: Option<String>,
         description: Option<String>,
     ) -> Result<ManagedSecret>;
 
-    async fn list_secrets(&self) -> Result<Vec<ManagedSecret>>;
+    async fn list_secrets(
+        &self,
+        request_scope: Option<&Self::RequestScope>,
+    ) -> Result<Vec<ManagedSecret>>;
 
     /// List managed secrets that authenticate the given harness.
     /// Returns an empty list for harnesses that do not use auth secrets (e.g. Oz).
     async fn list_harness_auth_secrets(
         &self,
+        request_scope: &Self::RequestScope,
         harness: warp_graphql::ai::AgentHarness,
     ) -> Result<Vec<ManagedSecret>>;
 
@@ -84,6 +111,17 @@ pub trait ManagedSecretsClient: 'static + Send + Sync {
         workload_token: String,
     ) -> Result<HashMap<String, ManagedSecretValue>>;
 
+    async fn get_task_startup_secrets(
+        &self,
+        task_id: String,
+        workload_token: String,
+    ) -> Result<TaskStartupSecrets> {
+        Ok(TaskStartupSecrets {
+            secrets: self.get_task_secrets(task_id, workload_token).await?,
+            gateway: None,
+        })
+    }
+
     /// Issue a short-lived OIDC identity token for the current task.
     ///
     /// The workload token is not passed explicitly - it's automatically provided
@@ -91,6 +129,7 @@ pub trait ManagedSecretsClient: 'static + Send + Sync {
     /// (see the `ServerApi` implementation).
     async fn issue_task_identity_token(
         &self,
+        request_scope: Option<&Self::RequestScope>,
         options: IdentityTokenOptions,
     ) -> Result<TaskIdentityToken>;
 }

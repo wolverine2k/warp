@@ -17,34 +17,29 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_channel::Sender;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use cloud_object_client::ObjectPermissionUpdateResult;
-use warp_graphql::object_permissions::AccessLevel;
-
-use crate::cloud_object::model::actions::{ObjectActionHistory, ObjectActionType};
-use crate::cloud_object::model::generic_string_model::GenericStringObjectId;
-use crate::cloud_object::{
+use cloud_object_client::{
+    GetCloudObjectResponse, GuestIdentifier, InitialLoadResponse, ObjectActionHistory,
+    ObjectActionType, ObjectClient, ObjectDeleteResult, ObjectMetadataUpdateResult,
+    ObjectPermissionUpdateResult, ObjectPermissionsUpdateData, ObjectUpdateMessage,
+};
+use cloud_object_models::{
+    CloudPreferenceModel, NotebookId, Platform, Preference, ServerFolder, ServerNotebook,
+    ServerPreference, ServerWorkflow, WorkflowId,
+};
+use cloud_objects::cloud_object::{
     BulkCreateCloudObjectResult, BulkCreateGenericStringObjectsRequest, CreateCloudObjectResult,
     CreateObjectRequest, CreatedCloudObject, GenericStringObjectFormat,
-    GenericStringObjectUniqueKey, JsonObjectType, ObjectDeleteResult, ObjectIdType,
-    ObjectMetadataUpdateResult, ObjectPermissionsUpdateData, ObjectType, ObjectsToUpdate, Owner,
-    Revision, RevisionAndLastEditor, ServerFolder, ServerMetadata, ServerNotebook, ServerObject,
-    ServerPermissions, ServerPreference, ServerWorkflow, UpdateCloudObjectResult,
+    GenericStringObjectUniqueKey, JsonObjectType, ObjectIdType, ObjectType, ObjectsToUpdate, Owner,
+    Revision, RevisionAndLastEditor, SerializedModel, ServerMetadata, ServerObject,
+    ServerPermissions, UpdateCloudObjectResult,
 };
-use crate::drive::folders::FolderId;
-use crate::drive::sharing::SharingAccessLevel;
-use crate::notebooks::NotebookId;
-use crate::server::cloud_objects::listener::ObjectUpdateMessage;
-use crate::server::cloud_objects::update_manager::{GetCloudObjectResponse, InitialLoadResponse};
-use crate::server::ids::{ServerId, ServerIdAndType, SyncId};
-use crate::server::server_api::object::{GuestIdentifier, ObjectClient};
-use crate::server::sync_queue::SerializedModel;
-use crate::settings::cloud_preferences::{CloudPreferenceModel, Platform, Preference};
-use crate::workflows::WorkflowId;
-
+use cloud_objects::drive::sharing::SharingAccessLevel;
+use cloud_objects::ids::{FolderId, GenericStringObjectId, ServerId, ServerIdAndType, SyncId};
+use warp_graphql::object_permissions::AccessLevel;
 /// A stateful fake cloud preferences backend.
 #[derive(Clone, Default)]
 pub struct FakeObjectClient {
@@ -129,7 +124,7 @@ impl FakeObjectClient {
             .map(|(id, stored)| {
                 let metadata = ServerMetadata {
                     uid: ServerId::from(*id),
-                    revision: stored.revision.clone(),
+                    revision: stored.revision,
                     metadata_last_updated_ts: stored.metadata_ts.into(),
                     trashed_ts: None,
                     folder_id: None,
@@ -246,7 +241,7 @@ impl ObjectClient for FakeObjectClient {
         stored.metadata_ts = Utc::now();
         Ok(UpdateCloudObjectResult::Success {
             revision_and_editor: RevisionAndLastEditor {
-                revision: stored.revision.clone(),
+                revision: stored.revision,
                 last_editor_uid: None,
             },
         })

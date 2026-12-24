@@ -2,25 +2,27 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Local, TimeZone as _};
+use cloud_object_models::{Workflow, WorkflowId};
+use cloud_objects::ids::{ClientId, HashableId as _, SyncId};
 use futures::Future;
 use serde::{Deserialize, Serialize};
 use warp_core::command::ExitCode;
+use warp_errors::report_error;
+use warp_terminal::shell::ShellType;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 use super::model::block::{AgentInteractionMetadata, Block, SerializedAIMetadata, SerializedBlock};
-use super::shell::ShellType;
+use crate::cloud_object::Space;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::cloud_object::model::view::CloudViewModel;
-use crate::cloud_object::Space;
-use crate::server::ids::{ClientId, HashableId as _, SyncId};
-use crate::terminal::model::session::{Session, SessionId};
+use crate::terminal::model::session::Session;
 use crate::util::dedupe_from_last;
 use crate::workflows::local_workflows::LocalWorkflows;
-use crate::workflows::workflow::Workflow;
-use crate::workflows::{WorkflowId, WorkflowSource, WorkflowType};
+use crate::workflows::{WorkflowSource, WorkflowType};
 
 mod up_arrow;
-pub(crate) use up_arrow::UpArrowHistoryConfig;
+pub use up_arrow::UpArrowHistoryConfig;
+use warp_core::SessionId;
 
 /// Data model for a history command persisted to sqlite, used as an intermediate representation
 /// between the sqlite schema (sqlite::model::Command) and the [`History`] model.
@@ -40,8 +42,8 @@ pub struct PersistedCommand {
     pub is_agent_executed: bool,
 }
 
-impl From<crate::persistence::model::Command> for PersistedCommand {
-    fn from(command: crate::persistence::model::Command) -> Self {
+impl From<persistence::model::Command> for PersistedCommand {
+    fn from(command: persistence::model::Command) -> Self {
         PersistedCommand {
             id: command.id,
             command: command.command,
@@ -113,7 +115,7 @@ impl ShellHost {
         }
     }
 
-    pub fn try_from_persisted_block(block: &crate::persistence::model::Block) -> Option<Self> {
+    pub fn try_from_persisted_block(block: &persistence::model::Block) -> Option<Self> {
         block
             .shell
             .as_ref()
@@ -156,32 +158,12 @@ pub enum HistoryEvent {
     Initialized(SessionId),
 }
 
-/// This holds the aggregated data from the "commands" table in sqlite. We aggregate as a means of
-/// de-duping, and store data mostly for the most recent execution for each command.
-#[derive(Debug)]
-struct CommandHistorySummary {
-    /// The execution metadata from the latest time a particular command was run.
-    most_recent_entry: HistoryEntry,
-    /// Counts the number of executions in the "commands" table. Note that this may not match the
-    /// count in the HISTFILE.
-    count: u32,
-}
-
-impl CommandHistorySummary {
-    fn new(most_recent_entry: HistoryEntry) -> Self {
-        Self {
-            most_recent_entry,
-            count: 1,
-        }
-    }
-}
-
 #[derive(Default, Debug)]
 pub struct History {
-    /// For each ShellHost, the de-duped commands from the sqlite "commands" table is stored here.
-    /// Each time a history file is read, it gets "joined" to the commands in here to add the
-    /// execution metadata from the most recent run.
-    persisted_commands_summary: HashMap<ShellHost, HashMap<String, CommandHistorySummary>>,
+    /// For each ShellHost, the de-duped commands from the sqlite "commands" table is stored here,
+    /// keyed by command string. Each time a history file is read, it gets "joined" to the
+    /// commands in here to add the execution metadata from the most recent run.
+    persisted_commands_summary: HashMap<ShellHost, HashMap<String, HistoryEntry>>,
 
     /// Entries from the history file for the host.  Immutable once loaded and
     /// shared between sessions.
@@ -205,7 +187,7 @@ pub struct History {
     session_id_to_shell_host: HashMap<SessionId, ShellHost>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkedWorkflowData {
     /// The history entry is linked to a `CloudWorkflow` by its ID.
     Id(SyncId),
@@ -460,7 +442,7 @@ impl History {
     pub fn new(persisted_commands: Vec<PersistedCommand>) -> Self {
         log::debug!("Creating new History model with persisted commands {persisted_commands:?}");
         let mut persisted_commands_summary =
-            HashMap::<ShellHost, HashMap<String, CommandHistorySummary>>::new();
+            HashMap::<ShellHost, HashMap<String, HistoryEntry>>::new();
 
         for command in persisted_commands {
             if let Some(shell_host) = command.shell_host.as_ref() {
@@ -470,8 +452,7 @@ impl History {
                 let hist_entry: HistoryEntry = command.into();
                 summaries
                     .entry(hist_entry.command.clone())
-                    .and_modify(|summary| summary.count += 1)
-                    .or_insert(CommandHistorySummary::new(hist_entry));
+                    .or_insert(hist_entry);
             }
         }
 
@@ -595,7 +576,7 @@ impl History {
             }
             Some(ReadHistoryFileState::Done) => {
                 let Some(history_file_commands) = self.history_file_commands.get(&host) else {
-                    log::error!(
+                    report_error!(
                         "History file commands should exist if history file has been read."
                     );
                     return;
@@ -646,7 +627,7 @@ impl History {
                     self.persisted_commands_summary
                         .get(&host)
                         .and_then(|summaries| summaries.get(&command))
-                        .map(|summary| summary.most_recent_entry.clone())
+                        .cloned()
                         .unwrap_or_else(|| HistoryEntry::command_only(command))
                 })
                 .map(Arc::new)
@@ -935,13 +916,13 @@ impl History {
         };
 
         for entry in session_commands.iter_mut().rev() {
-            if let Some(entry_start_ts) = &entry.start_ts {
-                if entry_start_ts.timestamp_millis() == command_start_ts.timestamp_millis() {
-                    let entry = Arc::make_mut(entry);
-                    entry.exit_code = Some(exit_code);
-                    entry.completed_ts = Some(command_completed_ts);
-                    break;
-                }
+            if let Some(entry_start_ts) = &entry.start_ts
+                && entry_start_ts.timestamp_millis() == command_start_ts.timestamp_millis()
+            {
+                let entry = Arc::make_mut(entry);
+                entry.exit_code = Some(exit_code);
+                entry.completed_ts = Some(command_completed_ts);
+                break;
             }
         }
     }

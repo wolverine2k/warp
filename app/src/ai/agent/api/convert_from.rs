@@ -1,14 +1,20 @@
 //! Conversions from MAA API types to application types.
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use ai::agent::action::{LifecycleEventType as StartAgentLifecycleEventType, ReadSkillRequest};
-use ai::agent::action_result::StartAgentVersion;
-use ai::agent::convert::ToolToAIAgentActionError;
-use ai::agent::UnknownCitationTypeError;
-use ai::skills::{
-    skill_reference_from_api_skill_ref, skill_reference_from_read_skill_ref, SkillPathOrigin,
+use ai::agent::action::{
+    AIAgentActionType, ReadSkillRequest, RunAgentsAgentRunConfig, RunAgentsExecutionMode,
+    RunAgentsRequest,
 };
+use ai::agent::convert::ToolToAIAgentActionError;
+use ai::agent::{AIAgentCitation, UnknownCitationTypeError};
+use ai::document::{AIDocumentId, AIDocumentVersion};
+use ai::skills::{
+    ParsedSkill, SkillPathOrigin, skill_reference_from_api_skill_ref,
+    skill_reference_from_read_skill_ref,
+};
+use ai_types::TaskId;
 use api::ask_user_question::question::QuestionType;
 use warp_core::channel::ChannelState;
 use warp_multi_agent_api as api;
@@ -17,18 +23,15 @@ use crate::ai::agent::api::convert_conversation::{
     convert_input_context, convert_tool_call_result_to_input,
 };
 use crate::ai::agent::comment::CodeReview;
-use crate::ai::agent::task::TaskId;
 use crate::ai::agent::todos::AIAgentTodoList;
 use crate::ai::agent::util::parse_markdown_into_text_and_code_sections;
 use crate::ai::agent::{
-    AIAgentAction, AIAgentActionType, AIAgentAttachment, AIAgentCitation, AIAgentInput,
-    AIAgentOutputMessage, AIAgentText, AIAgentTodo, ArtifactCreatedData, CloneRepositoryURL,
-    MessageId, RunAgentsAgentRunConfig, RunAgentsExecutionMode, RunAgentsRequest,
-    StartAgentExecutionMode, SubagentCall, SubagentType, SuggestedAgentModeWorkflow, SuggestedRule,
-    Suggestions, SummarizationType, TodoOperation, UserQueryMode, WebFetchStatus, WebSearchStatus,
+    AIAgentAction, AIAgentAttachment, AIAgentInput, AIAgentOutputMessage, AIAgentText, AIAgentTodo,
+    ArtifactCreatedData, BaseUserQuery, CloneRepositoryURL, InvokeSkillUserQuery, MessageId,
+    SubagentCall, SubagentType, SuggestedAgentModeWorkflow, SuggestedRule, Suggestions,
+    SummarizationType, TodoOperation, UserQueryMode, WebFetchStatus, WebSearchStatus,
 };
 use crate::ai::artifact_download::sanitized_basename;
-use crate::ai::document::ai_document_model::{AIDocumentId, AIDocumentVersion};
 
 impl TryFrom<api::Attachment> for AIAgentAttachment {
     type Error = anyhow::Error;
@@ -77,21 +80,6 @@ pub(crate) fn convert_user_query_mode(mode: Option<&api::UserQueryMode>) -> User
     }
 }
 
-fn convert_start_agent_lifecycle_event_type(
-    event_type: i32,
-) -> Option<StartAgentLifecycleEventType> {
-    let event_type = StartAgentLifecycleEventType::try_from(event_type).ok()?;
-    (event_type != StartAgentLifecycleEventType::Unspecified).then_some(event_type)
-}
-
-fn convert_start_agent_v2_harness_type(
-    harness: Option<api::start_agent_v2::execution_mode::Harness>,
-) -> Option<String> {
-    harness
-        .map(|harness| harness.r#type)
-        .filter(|harness_type| !harness_type.trim().is_empty())
-}
-
 /// Maps the proto `Harness` oneof to a client-side string identifier
 /// (e.g. "oz", "claude"). Returns `None` for an unset variant.
 pub(crate) fn convert_run_agents_harness(harness: Option<&api::Harness>) -> Option<String> {
@@ -103,34 +91,25 @@ pub(crate) fn convert_run_agents_harness(harness: Option<&api::Harness>) -> Opti
             api::harness::Variant::OpenCode(_) => "opencode",
             api::harness::Variant::Gemini(_) => "gemini",
             api::harness::Variant::Codex(_) => "codex",
+            api::harness::Variant::Pi(_) => "pi",
         }
         .to_string(),
     )
 }
 
-fn convert_start_agent_execution_mode(
-    execution_mode: Option<api::start_agent::ExecutionMode>,
-) -> StartAgentExecutionMode {
-    match execution_mode.and_then(|execution_mode| execution_mode.mode) {
-        Some(api::start_agent::execution_mode::Mode::Remote(remote)) => {
-            StartAgentExecutionMode::remote_with_defaults(remote.environment_id)
-        }
-        Some(api::start_agent::execution_mode::Mode::Local(_)) | None => {
-            StartAgentExecutionMode::local_with_defaults()
-        }
-    }
-}
-
 fn convert_run_agents_execution_mode(
-    execution_mode: Option<api::run_agents::ExecutionMode>,
+    execution_mode: Option<api::run_agents::ExecutionModeOneOf>,
 ) -> RunAgentsExecutionMode {
     match execution_mode {
-        Some(api::run_agents::ExecutionMode::Remote(remote)) => RunAgentsExecutionMode::Remote {
-            environment_id: remote.environment_id,
-            worker_host: remote.worker_host,
-            computer_use_enabled: remote.computer_use_enabled,
-        },
-        Some(api::run_agents::ExecutionMode::Local(_)) | None => RunAgentsExecutionMode::Local,
+        Some(api::run_agents::ExecutionModeOneOf::Remote(remote)) => {
+            RunAgentsExecutionMode::Remote {
+                environment_id: remote.environment_id,
+                worker_host: remote.worker_host,
+                computer_use_enabled: remote.computer_use_enabled,
+                runner_id: remote.runner_id,
+            }
+        }
+        Some(api::run_agents::ExecutionModeOneOf::Local(_)) | None => RunAgentsExecutionMode::Local,
     }
 }
 
@@ -139,6 +118,8 @@ fn convert_run_agents(
     skill_path_origin: &SkillPathOrigin,
 ) -> AIAgentActionType {
     let api::RunAgents {
+        github_commit_attribution,
+        metadata,
         summary,
         base_prompt,
         skills,
@@ -148,7 +129,10 @@ fn convert_run_agents(
         execution_mode,
         plan_id,
     } = run_agents;
-    AIAgentActionType::RunAgents(RunAgentsRequest {
+    AIAgentActionType::RunAgents(Box::new(RunAgentsRequest {
+        delegated_github_coauthor_user_uid: github_commit_attribution
+            .map(|attribution| attribution.coauthor_user_uid),
+        metadata,
         summary,
         base_prompt,
         skills: skills
@@ -161,9 +145,12 @@ fn convert_run_agents(
         agent_run_configs: agent_run_configs
             .into_iter()
             .map(|config| RunAgentsAgentRunConfig {
+                metadata: config.metadata,
                 name: config.name,
                 prompt: config.prompt,
                 title: config.title,
+                agent_identity_uid: config.agent_identity_uid,
+                model_id: config.model_id,
             })
             .collect(),
         plan_id,
@@ -171,42 +158,7 @@ fn convert_run_agents(
         // confirmation card from `CloudAgentSettings.last_selected_auth_secret`
         // before Accept. The proto does not carry it.
         harness_auth_secret_name: None,
-    })
-}
-
-fn convert_start_agent_v2_execution_mode(
-    execution_mode: Option<api::start_agent_v2::ExecutionMode>,
-    skill_path_origin: &SkillPathOrigin,
-) -> StartAgentExecutionMode {
-    match execution_mode.and_then(|execution_mode| execution_mode.mode) {
-        Some(api::start_agent_v2::execution_mode::Mode::Remote(remote)) => {
-            StartAgentExecutionMode::Remote {
-                environment_id: remote.environment_id,
-                skill_references: remote
-                    .skills
-                    .into_iter()
-                    .filter_map(|skill| {
-                        skill_reference_from_api_skill_ref(skill, skill_path_origin)
-                    })
-                    .collect(),
-                model_id: remote.model_id,
-                computer_use_enabled: remote.computer_use_enabled,
-                worker_host: remote.worker_host,
-                harness_type: convert_start_agent_v2_harness_type(remote.harness)
-                    .unwrap_or_default(),
-                title: remote.title,
-                // Auth secret is plumbed client-side via `RunAgentsRequest`;
-                // StartAgentV2 from the server never carries it.
-                auth_secret_name: None,
-            }
-        }
-        Some(api::start_agent_v2::execution_mode::Mode::Local(local)) => {
-            convert_start_agent_v2_harness_type(local.harness)
-                .map(StartAgentExecutionMode::local_harness)
-                .unwrap_or_else(StartAgentExecutionMode::local_with_defaults)
-        }
-        None => StartAgentExecutionMode::local_with_defaults(),
-    }
+    }))
 }
 
 /// Unexpected errors when trying to convert an [`api::Message`] to an [`AIAgentOutputMessage`].
@@ -268,8 +220,8 @@ impl ConvertAPIMessageToClientOutputMessage for api::Message {
         let citations = self
             .citations
             .iter()
-            .map(|citation| (*citation).clone().try_into())
-            .collect::<Result<Vec<AIAgentCitation>, UnknownCitationTypeError>>()?;
+            .filter_map(|citation| AIAgentCitation::try_from((*citation).clone()).ok())
+            .collect::<Vec<AIAgentCitation>>();
 
         match message {
             api::message::Message::AgentOutput(output) => Ok(MaybeAIAgentOutputMessage::Message(
@@ -650,7 +602,8 @@ impl ConvertAPIMessageToClientOutputMessage for api::Message {
             // Stage 2 plan-card config snapshot: hydrated separately by the
             // plan card's `AIDocumentModel` subscription, not via the
             // exchange/output stream. No client output message representation.
-            | api::message::Message::OrchestrationConfigSnapshot(_) => {
+            | api::message::Message::OrchestrationConfigSnapshot(_)
+            | api::message::Message::RequestMetadata(_) => {
                 Ok(MaybeAIAgentOutputMessage::NoClientRepresentation)
             }
         }
@@ -771,9 +724,18 @@ impl ConvertAPIToolCallToAIAgentAction for api::message::ToolCall {
             api::message::tool_call::Tool::RequestComputerUse(request_computer_use) => {
                 create_standard_action(request_computer_use.into())
             }
+            api::message::tool_call::Tool::StartRecording(start_recording) => {
+                create_standard_action(start_recording.try_into()?)
+            }
+            api::message::tool_call::Tool::Narrate(cue) => {
+                create_standard_action(AIAgentActionType::Narrate { text: cue.text })
+            }
+            api::message::tool_call::Tool::StopRecording(stop_recording) => {
+                create_standard_action(stop_recording.into())
+            }
             api::message::tool_call::Tool::Subagent(subagent) => {
-                use api::message::tool_call::subagent::conversation_search_metadata::Target;
                 use api::message::tool_call::subagent::Metadata;
+                use api::message::tool_call::subagent::conversation_search_metadata::Target;
                 let subagent_type = match subagent.metadata {
                     Some(Metadata::Cli(_)) => SubagentType::Cli,
                     Some(Metadata::Research(_)) => SubagentType::Research,
@@ -815,43 +777,6 @@ impl ConvertAPIToolCallToAIAgentAction for api::message::ToolCall {
                     subagent_type,
                 }))
             }
-            api::message::tool_call::Tool::StartAgent(start_agent) => {
-                create_standard_action(AIAgentActionType::StartAgent {
-                    version: StartAgentVersion::V1,
-                    name: start_agent.name,
-                    prompt: start_agent.prompt,
-                    execution_mode: convert_start_agent_execution_mode(start_agent.execution_mode),
-                    lifecycle_subscription: start_agent.lifecycle_subscription.map(
-                        |subscription| {
-                            subscription
-                                .event_types
-                                .into_iter()
-                                .filter_map(convert_start_agent_lifecycle_event_type)
-                                .collect()
-                        },
-                    ),
-                })
-            }
-            api::message::tool_call::Tool::StartAgentV2(start_agent) => {
-                create_standard_action(AIAgentActionType::StartAgent {
-                    version: StartAgentVersion::V2,
-                    name: start_agent.name,
-                    prompt: start_agent.prompt,
-                    execution_mode: convert_start_agent_v2_execution_mode(
-                        start_agent.execution_mode,
-                        params.skill_path_origin,
-                    ),
-                    lifecycle_subscription: start_agent.lifecycle_subscription.map(
-                        |subscription| {
-                            subscription
-                                .event_types
-                                .into_iter()
-                                .filter_map(convert_start_agent_lifecycle_event_type)
-                                .collect()
-                        },
-                    ),
-                })
-            }
             api::message::tool_call::Tool::RunAgents(orchestrate) => {
                 create_standard_action(convert_run_agents(orchestrate, params.skill_path_origin))
             }
@@ -860,6 +785,9 @@ impl ConvertAPIToolCallToAIAgentAction for api::message::ToolCall {
                     addresses: send_message.addresses,
                     subject: send_message.subject,
                     message: send_message.message,
+                    delegated_github_coauthor_user_uid: send_message
+                        .github_commit_attribution
+                        .map(|attribution| attribution.coauthor_user_uid),
                 })
             }
             api::message::tool_call::Tool::InsertReviewComments(insert_review_comments) => {
@@ -957,6 +885,7 @@ pub fn user_inputs_from_messages(messages: &[api::Message]) -> Vec<AIAgentInput>
                     user_query_mode: convert_user_query_mode(uq.mode.as_ref()),
                     running_command: None,
                     intended_agent: Some(uq.intended_agent()),
+                    base: BaseUserQuery::from_message(uq),
                 });
             }
             api::message::Message::SystemQuery(sq) => {
@@ -982,14 +911,36 @@ pub fn user_inputs_from_messages(messages: &[api::Message]) -> Vec<AIAgentInput>
                                 context: ctx,
                             });
                         }
-                        api::message::system_query::Type::FetchReviewComments(fetch) => {
-                            inputs.push(AIAgentInput::FetchReviewComments {
-                                repo_path: fetch.repo_path.clone(),
-                                context: ctx,
-                            });
-                        }
                         _ => {}
                     }
+                }
+            }
+            api::message::Message::InvokeSkill(invoke_skill) => {
+                if let Some(skill) = invoke_skill.skill.clone()
+                    && let Ok(skill) = ParsedSkill::try_from_api_with_origin(
+                        skill,
+                        &SkillPathOrigin::RestoredDisplayOnly,
+                    )
+                {
+                    inputs.push(AIAgentInput::InvokeSkill {
+                        context: Arc::new([]),
+                        skill,
+                        user_query: invoke_skill.user_query.as_ref().map(|query| {
+                            InvokeSkillUserQuery {
+                                query: query.query.clone(),
+                                referenced_attachments: query
+                                    .referenced_attachments
+                                    .iter()
+                                    .filter_map(|(key, attachment)| {
+                                        AIAgentAttachment::try_from(attachment.clone())
+                                            .ok()
+                                            .map(|attachment| (key.clone(), attachment))
+                                    })
+                                    .collect(),
+                                base: BaseUserQuery::from_message(query),
+                            }
+                        }),
+                    });
                 }
             }
             api::message::Message::ToolCallResult(tcr) => {

@@ -1,25 +1,23 @@
 use chrono::{DateTime, Utc};
+use cloud_object_models::{AgentConfigSnapshot, CloudScheduledAmbientAgent, ScheduledAmbientAgent};
+use cloud_objects::ids::{ServerId, SyncId};
 use comfy_table::Cell;
 use futures::future;
 use serde::Serialize;
+use warp_cli::GlobalOptions;
 use warp_cli::agent::OutputFormat;
 use warp_cli::schedule::{
     CreateScheduleArgs, DeleteScheduleArgs, GetScheduleArgs, PauseScheduleArgs, ScheduleCommand,
     ScheduleSubcommand, UnpauseScheduleArgs, UpdateScheduleArgs,
 };
-use warp_cli::GlobalOptions;
 use warp_graphql::queries::get_scheduled_agent_history::ScheduledAgentHistory;
 use warpui::platform::TerminationMode;
 use warpui::{AppContext, SingletonEntity};
 
 use super::common::{EnvironmentChoice, ResolveConfigurationError};
 use super::output::{self, TableFormat};
-use crate::ai::ambient_agents::scheduled::{
-    CloudScheduledAmbientAgent, ScheduledAgentManager, ScheduledAmbientAgent, UpdateScheduleParams,
-};
-use crate::ai::ambient_agents::AgentConfigSnapshot;
+use crate::ai::ambient_agents::scheduled::{ScheduledAgentManager, UpdateScheduleParams};
 use crate::cloud_object::{CloudObject, CloudObjectLookup as _};
-use crate::server::ids::{ServerId, SyncId};
 use crate::util::time_format::format_approx_duration_from_now_utc;
 
 /// Run a scheduled agent command.
@@ -51,6 +49,13 @@ fn create(ctx: &mut AppContext, args: CreateScheduleArgs) -> anyhow::Result<()> 
                 super::report_fatal_error(err, ctx);
                 return;
             }
+            let team_scope = match super::common::resolve_object_scope(&args.scope, ctx) {
+                Ok(team_scope) => team_scope,
+                Err(err) => {
+                    super::report_fatal_error(err, ctx);
+                    return;
+                }
+            };
 
             let loaded_file = match args.config_file.file.as_deref() {
                 Some(path) => match super::config_file::load_config_file(path) {
@@ -64,40 +69,39 @@ fn create(ctx: &mut AppContext, args: CreateScheduleArgs) -> anyhow::Result<()> 
             };
 
             let mut environment_args = args.environment;
-            if environment_args.environment.is_none() && !environment_args.no_environment {
-                if let Some(environment_id) = loaded_file
+            if environment_args.environment.is_none()
+                && !environment_args.no_environment
+                && let Some(environment_id) = loaded_file
                     .as_ref()
                     .and_then(|f| f.file.environment_id.clone())
-                {
-                    environment_args.environment = Some(environment_id);
-                }
+            {
+                environment_args.environment = Some(environment_id);
             }
 
-            let environment_id = match EnvironmentChoice::resolve_for_create(environment_args, ctx)
-            {
-                Ok(EnvironmentChoice::None) => {
-                    eprintln!("Scheduling agent to run without an environment.");
-                    None
-                }
-                Ok(EnvironmentChoice::Environment { id, .. }) => Some(id),
-                Err(ResolveConfigurationError::Canceled) => {
-                    ctx.terminate_app(TerminationMode::ForceTerminate, None);
-                    return;
-                }
-                Err(err) => {
-                    super::report_fatal_error(anyhow::anyhow!(err), ctx);
-                    return;
-                }
-            };
-
-            let owner =
-                match super::common::resolve_owner(args.scope.team, args.scope.personal, ctx) {
-                    Ok(owner) => owner,
+            let environment_id =
+                match EnvironmentChoice::resolve_for_create(environment_args, &team_scope, ctx) {
+                    Ok(EnvironmentChoice::None) => {
+                        eprintln!("Scheduling agent to run without an environment.");
+                        None
+                    }
+                    Ok(EnvironmentChoice::Environment { id, .. }) => Some(id),
+                    Err(ResolveConfigurationError::Canceled) => {
+                        ctx.terminate_app(TerminationMode::ForceTerminate, None);
+                        return;
+                    }
                     Err(err) => {
-                        super::report_fatal_error(err, ctx);
+                        super::report_fatal_error(anyhow::anyhow!(err), ctx);
                         return;
                     }
                 };
+
+            let owner = match super::common::resolve_owner_for_team_scope(&team_scope, ctx) {
+                Ok(owner) => owner,
+                Err(err) => {
+                    super::report_fatal_error(err, ctx);
+                    return;
+                }
+            };
 
             let cli_mcp_servers =
                 match super::mcp_config::build_mcp_servers_from_specs(&args.mcp_specs) {
@@ -110,7 +114,8 @@ fn create(ctx: &mut AppContext, args: CreateScheduleArgs) -> anyhow::Result<()> 
 
             let merged_config = super::config_file::merge_with_precedence(
                 loaded_file.as_ref(),
-                crate::ai::ambient_agents::AgentConfigSnapshot {
+                cloud_object_models::AgentConfigSnapshot {
+                    experimental: None,
                     name: None,
                     environment_id,
                     // TODO(REMOTE-1936): support --runner for scheduled agents.
@@ -130,6 +135,7 @@ fn create(ctx: &mut AppContext, args: CreateScheduleArgs) -> anyhow::Result<()> 
                     byop_api_type: None,
                     compaction_model_provider_id: None,
                     compaction_model_id: None,
+                    additional_source_repos: None,
                 },
             );
 
@@ -137,7 +143,13 @@ fn create(ctx: &mut AppContext, args: CreateScheduleArgs) -> anyhow::Result<()> 
             let model_id = match merged_config
                 .model_id
                 .as_deref()
-                .map(|model_id| super::common::validate_agent_mode_base_model_id(model_id, ctx))
+                .map(|model_id| {
+                    super::common::validate_agent_mode_base_model_id_for_scope(
+                        model_id,
+                        &team_scope,
+                        ctx,
+                    )
+                })
                 .transpose()
             {
                 Ok(id) => id.map(|id| id.to_string()),
@@ -441,10 +453,11 @@ fn update(ctx: &mut AppContext, args: UpdateScheduleArgs) -> anyhow::Result<()> 
             };
 
             let mut environment_args = args.environment;
-            if environment_args.environment.is_none() && !environment_args.remove_environment {
-                if let Some(environment_id) = file_config.and_then(|f| f.environment_id.clone()) {
-                    environment_args.environment = Some(environment_id);
-                }
+            if environment_args.environment.is_none()
+                && !environment_args.remove_environment
+                && let Some(environment_id) = file_config.and_then(|f| f.environment_id.clone())
+            {
+                environment_args.environment = Some(environment_id);
             }
 
             let environment_id = match EnvironmentChoice::resolve_for_update(environment_args, ctx)

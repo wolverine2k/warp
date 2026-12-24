@@ -1,19 +1,20 @@
+use ai_types::{AIConversationId, AmbientAgentTaskId};
+use cloud_objects::cloud_object::{Owner, ServerGuestSubject};
+use cloud_objects::drive::sharing::SharingAccessLevel;
+use cloud_objects::ids::ServerId;
 use warp_cli::agent::Harness;
-use warpui::{AppContext, EntityId, SingletonEntity};
+use warp_server_auth::auth_state::AuthStateProvider;
+use warpui::{AppContext, EntityId, ModelHandle, SingletonEntity};
 
 use crate::ai::agent::api::ServerConversationToken;
-use crate::ai::agent::conversation::{
-    AIAgentHarness, AIConversationId, ServerAIConversationMetadata,
-};
+use crate::ai::agent::conversation::{AIAgentHarness, ServerAIConversationMetadata};
 use crate::ai::agent_conversations_model::AgentConversationsModel;
 use crate::ai::ambient_agents::{
-    conversation_output_status_from_conversation, AmbientAgentTask, AmbientAgentTaskId,
-    AmbientConversationStatus,
+    AmbientAgentTask, AmbientConversationStatus, conversation_output_status_from_conversation,
 };
 use crate::ai::blocklist::BlocklistAIHistoryModel;
-use crate::auth::AuthStateProvider;
-use crate::cloud_object::{Owner, ServerGuestSubject};
-use crate::drive::sharing::SharingAccessLevel;
+use crate::terminal::TerminalModel;
+use crate::terminal::view::ambient_agent::AmbientAgentViewModel;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,61 @@ pub(crate) enum TombstoneCta {
 pub(in crate::terminal::view) enum CloudConversationContinuationUiState {
     FollowupInput,
     Tombstone { cta: Option<TombstoneCta> },
+}
+
+/// How a follow-up prompt for this pane should be routed. Single source of truth shared by the
+/// submission router (so a remote cloud conversation never continues on the local agent) and the
+/// agent input footer live-VM indicator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AIQueryRouting {
+    /// Connected as a live shared-session viewer; the follow-up is forwarded to the sharer.
+    /// `is_executor` gates whether this viewer may submit. `ambient_agent_task_id` is `None`
+    /// for a shared local session, so the footer's live-VM indicator stays hidden for those.
+    /// Also covers a disconnected pane whose owned run has an execution we can't attach to.
+    LiveRemoteVm {
+        is_executor: bool,
+        ambient_agent_task_id: Option<AmbientAgentTaskId>,
+    },
+    /// Disconnected but resumable owned Oz cloud conversation; the follow-up must start a new cloud
+    /// VM via cloud-to-cloud handoff.
+    NewCloudVm { task_id: AmbientAgentTaskId },
+    /// A finished/non-resumable remote cloud conversation (non-owner finished viewer, blocked
+    /// source, non-Oz tombstone). The input is non-editable; a follow-up must never run locally.
+    UnconnectedReadOnly,
+    /// Continues on the local machine. Covers ordinary local agent panes and local ambient sharers
+    /// (e.g. `run_agents(local)` orchestration children, `/remote-control` of a local session).
+    Local,
+}
+
+/// Which cloud-connection chip the agent input footer should show for a routing decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloudRoutingIndicator {
+    LiveSession,
+    NewCloudVm,
+}
+
+impl AIQueryRouting {
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    /// Live-VM requires an ambient task id so shared local session viewers stay unmarked.
+    pub(crate) fn cloud_routing_indicator(&self) -> Option<CloudRoutingIndicator> {
+        match self {
+            Self::LiveRemoteVm {
+                ambient_agent_task_id: Some(_),
+                ..
+            } => Some(CloudRoutingIndicator::LiveSession),
+            Self::NewCloudVm { .. } => Some(CloudRoutingIndicator::NewCloudVm),
+            // Shared *local* session viewers (no ambient task) and non-live panes show no indicator.
+            Self::LiveRemoteVm {
+                ambient_agent_task_id: None,
+                ..
+            }
+            | Self::UnconnectedReadOnly
+            | Self::Local => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,10 +101,28 @@ impl CloudConversationContinuationError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConversationAccess {
+pub(crate) enum ConversationAccess {
     Edit,
     ViewOnly,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompletedChildPresentation {
+    Continuation,
+    PassiveTranscript,
+}
+
+pub(crate) fn completed_child_presentation(
+    access: ConversationAccess,
+    blocks_cloud_followups: bool,
+) -> CompletedChildPresentation {
+    match (access, blocks_cloud_followups) {
+        (ConversationAccess::Edit, false) => CompletedChildPresentation::Continuation,
+        (ConversationAccess::Edit, true)
+        | (ConversationAccess::ViewOnly, _)
+        | (ConversationAccess::Unknown, _) => CompletedChildPresentation::PassiveTranscript,
+    }
 }
 
 pub(in crate::terminal::view) fn resolve_cloud_conversation_continuation_ui_state(
@@ -78,22 +152,21 @@ pub(in crate::terminal::view) fn resolve_cloud_conversation_continuation_ui_stat
         .map(|token| ServerConversationToken::new(token.to_string()));
     let history_model = BlocklistAIHistoryModel::as_ref(app);
 
-    if let Some(conversation_token) = conversation_token.as_ref() {
-        if let Some(metadata) =
+    if let Some(conversation_token) = conversation_token.as_ref()
+        && let Some(metadata) =
             history_model.get_server_conversation_metadata_by_server_token(conversation_token)
-        {
-            return continuation_ui_state_for_harness_and_access(
-                metadata.harness,
-                conversation_access(metadata, app),
-                terminal_view_id,
-                Some(conversation_token),
-                task_id,
-                history_model,
-            );
-        }
+    {
+        return continuation_ui_state_for_harness_and_access(
+            metadata.harness,
+            conversation_access(metadata, app),
+            terminal_view_id,
+            Some(conversation_token),
+            task_id,
+            history_model,
+        );
     }
 
-    let access = task_creator_access(&task, app);
+    let access = task_ownership_access(&task, app);
     if access == ConversationAccess::Edit {
         return continuation_ui_state_for_harness_and_access(
             task_harness(&task),
@@ -110,6 +183,109 @@ pub(in crate::terminal::view) fn resolve_cloud_conversation_continuation_ui_stat
     } else {
         Err(CloudConversationContinuationError::MissingServerConversationMetadata)
     }
+}
+
+/// Resolves the ambient agent task id for a pane: the attached ambient view model's task id
+/// takes priority, falling back to the terminal model's own. Shared by
+/// [`resolve_ai_query_routing`] and other callers so they can't drift on how they resolve it.
+pub(crate) fn resolve_ambient_agent_task_id(
+    ambient_agent_view_model: Option<&ModelHandle<AmbientAgentViewModel>>,
+    terminal_model: &TerminalModel,
+    app: &AppContext,
+) -> Option<AmbientAgentTaskId> {
+    ambient_agent_view_model
+        .and_then(|model| model.as_ref(app).task_id())
+        .or_else(|| terminal_model.ambient_agent_task_id())
+}
+
+/// Resolves the [`AIQueryRouting`] for a pane from its terminal model and optional ambient
+/// view model. `terminal_model` must already be locked by the caller; this function does not lock
+/// it, and reuses [`resolve_cloud_conversation_continuation_ui_state`] for the disconnected case.
+pub(crate) fn resolve_ai_query_routing(
+    terminal_view_id: EntityId,
+    ambient_agent_view_model: Option<&ModelHandle<AmbientAgentViewModel>>,
+    terminal_model: &TerminalModel,
+    app: &AppContext,
+) -> AIQueryRouting {
+    let status = terminal_model.shared_session_status();
+    let is_ambient = terminal_model.is_shared_ambient_agent_session()
+        || ambient_agent_view_model.is_some_and(|model| model.as_ref(app).is_ambient_agent());
+    let is_transcript_viewer = terminal_model.is_conversation_transcript_viewer();
+    // `None` for a shared *local* session, hiding the footer's live-VM indicator for it.
+    let ambient_agent_task_id =
+        resolve_ambient_agent_task_id(ambient_agent_view_model, terminal_model, app);
+
+    // Attached viewers debug the retained sandbox through its authorized session path.
+    // Ordinary server follow-ups are a separate operation that can create a replacement.
+    if status.is_active_viewer() {
+        return AIQueryRouting::LiveRemoteVm {
+            is_executor: status.is_executor(),
+            ambient_agent_task_id,
+        };
+    }
+    if status.is_active_sharer() {
+        return AIQueryRouting::Local;
+    }
+
+    if let Some(task_id) = ambient_agent_task_id
+        && let Some(task) = AgentConversationsModel::as_ref(app).get_task_data(&task_id)
+        && is_retained_setup_failure_debug_editable(&task, app)
+    {
+        return AIQueryRouting::LiveRemoteVm {
+            is_executor: false,
+            ambient_agent_task_id: Some(task_id),
+        };
+    }
+
+    // Ordinary local pane, or a sharer running locally (e.g. a local orchestration child).
+    if !is_ambient && !is_transcript_viewer {
+        return AIQueryRouting::Local;
+    }
+    // Disconnected / ended / transcript ambient pane: defer to the resolved continuation state.
+    let Some(task_id) = ambient_agent_task_id else {
+        return AIQueryRouting::Local;
+    };
+
+    match resolve_cloud_conversation_continuation_ui_state(terminal_view_id, task_id, app) {
+        // Editable, resumable owned Oz cloud conversation -> the follow-up starts a new cloud VM.
+        Ok(CloudConversationContinuationUiState::FollowupInput)
+            if !terminal_model.is_read_only() =>
+        {
+            AIQueryRouting::NewCloudVm { task_id }
+        }
+        // A resumed third-party-harness "Continue" tombstone is now an editable pane, so its
+        // follow-up must also start a new cloud VM rather than be blocked as read-only.
+        Ok(CloudConversationContinuationUiState::Tombstone {
+            cta: Some(TombstoneCta::ContinueInCloud { .. }),
+        }) if !terminal_model.is_read_only() => AIQueryRouting::NewCloudVm { task_id },
+        // Active execution with no attached viewer: surface stale-pane guidance, never local.
+        Err(CloudConversationContinuationError::ActiveTaskExecution) => {
+            AIQueryRouting::LiveRemoteVm {
+                is_executor: false,
+                ambient_agent_task_id: Some(task_id),
+            }
+        }
+        // Any other outcome on an existing cloud task is non-resumable here: read-only, never local.
+        Ok(_) | Err(_) => AIQueryRouting::UnconnectedReadOnly,
+    }
+}
+
+/// Whether the current principal can edit the retained setup-failure session's input.
+fn is_retained_setup_failure_debug_editable(task: &AmbientAgentTask, app: &AppContext) -> bool {
+    task.is_setup_failure_debug_session_open()
+        && task_ownership_access(task, app) == ConversationAccess::Edit
+}
+
+/// Task-id-only entry point for [`is_retained_setup_failure_debug_editable`], for callers that
+/// know the ambient task id but don't hold a locked [`TerminalModel`]. Returns `false` when the
+/// task hasn't been fetched into [`AgentConversationsModel`] yet.
+pub(crate) fn is_retained_setup_failure_debug_editable_for_task(
+    task_id: AmbientAgentTaskId,
+    app: &AppContext,
+) -> bool {
+    AgentConversationsModel::as_ref(app)
+        .get_task_data(&task_id)
+        .is_some_and(|task| is_retained_setup_failure_debug_editable(&task, app))
 }
 
 fn continuation_ui_state_for_harness_and_access(
@@ -137,13 +313,21 @@ fn continuation_ui_state_for_harness_and_access(
             Ok(CloudConversationContinuationUiState::Tombstone { cta })
         }
         (
-            AIAgentHarness::ClaudeCode | AIAgentHarness::Gemini | AIAgentHarness::Codex,
+            AIAgentHarness::ClaudeCode
+            | AIAgentHarness::Gemini
+            | AIAgentHarness::Pi
+            | AIAgentHarness::Antigravity
+            | AIAgentHarness::Codex,
             ConversationAccess::Edit,
         ) => Ok(CloudConversationContinuationUiState::Tombstone {
             cta: Some(TombstoneCta::ContinueInCloud { task_id }),
         }),
         (
-            AIAgentHarness::ClaudeCode | AIAgentHarness::Gemini | AIAgentHarness::Codex,
+            AIAgentHarness::ClaudeCode
+            | AIAgentHarness::Gemini
+            | AIAgentHarness::Pi
+            | AIAgentHarness::Antigravity
+            | AIAgentHarness::Codex,
             ConversationAccess::ViewOnly,
         ) => Ok(CloudConversationContinuationUiState::Tombstone { cta: None }),
         (AIAgentHarness::Unknown, _) => Err(CloudConversationContinuationError::UnknownHarness),
@@ -153,7 +337,7 @@ fn continuation_ui_state_for_harness_and_access(
     }
 }
 
-fn conversation_access(
+pub(crate) fn conversation_access(
     metadata: &ServerAIConversationMetadata,
     app: &AppContext,
 ) -> ConversationAccess {
@@ -218,20 +402,49 @@ fn conversation_access(
     }
 }
 
-fn task_creator_access(task: &AmbientAgentTask, app: &AppContext) -> ConversationAccess {
-    let Some(current_user_uid) = AuthStateProvider::as_ref(app).get().user_id() else {
-        return ConversationAccess::Unknown;
-    };
+pub(crate) fn completed_child_conversation_access(
+    metadata: Option<&ServerAIConversationMetadata>,
+    task: Option<&AmbientAgentTask>,
+    app: &AppContext,
+) -> ConversationAccess {
+    match metadata {
+        Some(metadata) => conversation_access(metadata, app),
+        None => task
+            .map(|task| task_ownership_access(task, app))
+            .unwrap_or(ConversationAccess::Unknown),
+    }
+}
 
+/// Whether the current principal may edit a task with no conversation yet: either its creator,
+/// or a member of the owning team, mirroring the team check `conversation_access` already
+/// applies once a conversation exists.
+fn task_ownership_access(task: &AmbientAgentTask, app: &AppContext) -> ConversationAccess {
+    if is_current_user_on_owning_team(task, app) {
+        return ConversationAccess::Edit;
+    }
+
+    let current_user_uid = AuthStateProvider::as_ref(app).get().user_id();
     if task
         .creator
         .as_ref()
-        .is_some_and(|creator| creator.uid == current_user_uid.as_str())
+        .is_some_and(|creator| current_user_uid.is_some_and(|uid| creator.uid == uid.as_str()))
     {
         ConversationAccess::Edit
     } else {
         ConversationAccess::Unknown
     }
+}
+
+fn is_current_user_on_owning_team(task: &AmbientAgentTask, app: &AppContext) -> bool {
+    let Some(scope) = task.scope.as_ref().filter(|scope| scope.is_team()) else {
+        return false;
+    };
+    let Ok(team_uid) = ServerId::try_from(scope.uid.as_str()) else {
+        return false;
+    };
+    UserWorkspaces::as_ref(app)
+        .team_from_uid_across_all_workspaces(team_uid)
+        .is_some()
 }
 
 fn task_harness(task: &AmbientAgentTask) -> AIAgentHarness {
@@ -245,6 +458,8 @@ fn task_harness(task: &AmbientAgentTask) -> AIAgentHarness {
         Harness::Oz => AIAgentHarness::Oz,
         Harness::Claude => AIAgentHarness::ClaudeCode,
         Harness::Gemini => AIAgentHarness::Gemini,
+        Harness::Pi => AIAgentHarness::Pi,
+        Harness::Antigravity => AIAgentHarness::Antigravity,
         Harness::Codex => AIAgentHarness::Codex,
         Harness::OpenCode | Harness::Unknown => AIAgentHarness::Unknown,
     }

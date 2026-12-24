@@ -16,11 +16,13 @@ pub(super) mod proxy;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 
-use warpui::r#async::executor;
+use warp_core::send_telemetry_from_app_ctx;
+use warp_errors::report_error;
 use warpui::SingletonEntity;
+use warpui::r#async::executor;
 
 use super::server_model::{ConnectionId, ServerModel};
-use crate::{send_telemetry_from_app_ctx, TelemetryEvent};
+use crate::TelemetryEvent;
 
 /// Run the `remote-server-daemon` subcommand.
 ///
@@ -50,11 +52,11 @@ pub(crate) fn launch_daemon(identity_key: &str, ctx: &mut warpui::AppContext) {
     let socket_path = proxy::socket_path(identity_key);
     let pid_path = proxy::pid_path(identity_key);
 
-    if let Some(parent) = socket_path.parent() {
-        if let Err(e) = proxy::ensure_private_daemon_dir(parent) {
-            log::error!("Failed to create daemon directory: {e}");
-            return;
-        }
+    if let Some(parent) = socket_path.parent()
+        && let Err(e) = proxy::ensure_private_daemon_dir(parent)
+    {
+        report_error!(e.context("Failed to create daemon directory"));
+        return;
     }
     if socket_path.exists() {
         let _ = std::fs::remove_file(&socket_path);
@@ -63,7 +65,7 @@ pub(crate) fn launch_daemon(identity_key: &str, ctx: &mut warpui::AppContext) {
     let listener = match std::os::unix::net::UnixListener::bind(&socket_path) {
         Ok(l) => l,
         Err(e) => {
-            log::error!("Daemon: failed to bind socket: {e}");
+            report_error!(anyhow::Error::new(e).context("Daemon: failed to bind socket"));
             return;
         }
     };
@@ -104,7 +106,7 @@ pub(crate) fn launch_daemon(identity_key: &str, ctx: &mut warpui::AppContext) {
             let listener = match async_io::Async::new(listener) {
                 Ok(l) => l,
                 Err(e) => {
-                    log::error!("Daemon: async listener error: {e}");
+                    report_error!(anyhow::Error::new(e).context("Daemon: async listener error"));
                     return;
                 }
             };
@@ -123,7 +125,7 @@ pub(crate) fn launch_daemon(identity_key: &str, ctx: &mut warpui::AppContext) {
                             ))
                             .detach();
                     }
-                    Err(e) => log::error!("Daemon: accept error: {e}"),
+                    Err(e) => report_error!(anyhow::Error::new(e).context("Daemon: accept error")),
                 }
             }
         })
@@ -152,10 +154,10 @@ pub(super) async fn handle_daemon_connection(
     spawner: warpui::ModelSpawner<ServerModel>,
     exec: std::sync::Arc<executor::Background>,
 ) {
-    use futures::io::{AsyncWriteExt, BufReader, BufWriter};
     use futures::AsyncReadExt as _;
+    use futures::io::{AsyncWriteExt, BufReader, BufWriter};
 
-    let (conn_tx, conn_rx) = async_channel::unbounded::<remote_server::proto::ServerMessage>();
+    let (conn_tx, conn_rx) = async_channel::unbounded::<::remote_server::proto::ServerMessage>();
 
     // Register with ServerModel (cancels grace timer if running).
     let _ = spawner
@@ -178,7 +180,7 @@ pub(super) async fn handle_daemon_connection(
     exec.spawn(async move {
         let mut reader = BufReader::new(read_half);
         loop {
-            match remote_server::protocol::read_client_message(&mut reader).await {
+            match ::remote_server::protocol::read_client_message(&mut reader).await {
                 Ok(msg) => {
                     let result = spawner_reader
                         .spawn(move |me, ctx| {
@@ -190,7 +192,7 @@ pub(super) async fn handle_daemon_connection(
                         break;
                     }
                 }
-                Err(remote_server::protocol::ProtocolError::UnexpectedEof) => {
+                Err(::remote_server::protocol::ProtocolError::UnexpectedEof) => {
                     log::info!("Daemon: proxy {conn_id} disconnected (EOF)");
                     break;
                 }
@@ -203,7 +205,10 @@ pub(super) async fn handle_daemon_connection(
                             "Daemon: read error from conn {conn_id} (client disconnected): {e}"
                         );
                     } else {
-                        log::error!("Daemon: fatal read error from conn {conn_id}: {e}");
+                        report_error!(
+                            anyhow::Error::new(e).context("Daemon: fatal read error from conn"),
+                            extra: { "conn_id" => %conn_id }
+                        );
                     }
                     break;
                 }
@@ -223,12 +228,15 @@ pub(super) async fn handle_daemon_connection(
     // Drains outbound messages until conn_rx closes (reader called
     // deregister_connection) or a fatal write error occurs.
     while let Ok(msg) = conn_rx.recv().await {
-        if let Err(e) = remote_server::protocol::write_server_message(&mut writer, &msg).await {
+        if let Err(e) = ::remote_server::protocol::write_server_message(&mut writer, &msg).await {
             if !e.is_write_recoverable() {
                 if is_disconnect_protocol_error(&e) {
                     log::warn!("Daemon: write error on conn {conn_id} (client disconnected): {e}");
                 } else {
-                    log::error!("Daemon: write error on conn {conn_id}: {e}");
+                    report_error!(
+                        anyhow::Error::new(e).context("Daemon: write error on conn"),
+                        extra: { "conn_id" => %conn_id }
+                    );
                 }
                 break;
             }
@@ -242,20 +250,24 @@ pub(super) async fn handle_daemon_connection(
             if msg.request_id.is_empty() {
                 continue;
             }
-            let error_msg = remote_server::proto::ServerMessage {
+            let error_msg = ::remote_server::proto::ServerMessage {
                 request_id: msg.request_id.clone(),
-                message: Some(remote_server::proto::server_message::Message::Error(
-                    remote_server::proto::ErrorResponse {
-                        code: remote_server::proto::ErrorCode::Internal.into(),
+                message: Some(::remote_server::proto::server_message::Message::Error(
+                    ::remote_server::proto::ErrorResponse {
+                        code: ::remote_server::proto::ErrorCode::Internal.into(),
                         message: format!("Response could not be delivered: {e}"),
                     },
                 )),
             };
             if let Err(e2) =
-                remote_server::protocol::write_server_message(&mut writer, &error_msg).await
+                ::remote_server::protocol::write_server_message(&mut writer, &error_msg).await
             {
                 if !e2.is_write_recoverable() {
-                    log::error!("Daemon: failed to send error response on conn {conn_id}: {e2}");
+                    report_error!(
+                        anyhow::Error::new(e2)
+                            .context("Daemon: failed to send error response on conn"),
+                        extra: { "conn_id" => %conn_id }
+                    );
                     break;
                 }
                 log::warn!("Daemon: failed to send error response on conn {conn_id}: {e2}");
@@ -269,7 +281,10 @@ pub(super) async fn handle_daemon_connection(
             if is_disconnect_io_error(&e) {
                 log::warn!("Daemon: flush error on conn {conn_id} (client disconnected): {e}");
             } else {
-                log::error!("Daemon: flush error on conn {conn_id}: {e}");
+                report_error!(
+                    anyhow::Error::new(e).context("Daemon: flush error on conn"),
+                    extra: { "conn_id" => %conn_id }
+                );
             }
             break;
         }
@@ -297,14 +312,14 @@ fn is_disconnect_io_error(e: &std::io::Error) -> bool {
 }
 
 /// Returns `true` if the `ProtocolError` wraps a disconnect IO error.
-fn is_disconnect_error(e: &remote_server::protocol::ProtocolError) -> bool {
+fn is_disconnect_error(e: &::remote_server::protocol::ProtocolError) -> bool {
     match e {
-        remote_server::protocol::ProtocolError::Io(io_err) => is_disconnect_io_error(io_err),
+        ::remote_server::protocol::ProtocolError::Io(io_err) => is_disconnect_io_error(io_err),
         _ => false,
     }
 }
 
 /// Alias for [`is_disconnect_error`] — used in the write path for clarity.
-fn is_disconnect_protocol_error(e: &remote_server::protocol::ProtocolError) -> bool {
+fn is_disconnect_protocol_error(e: &::remote_server::protocol::ProtocolError) -> bool {
     is_disconnect_error(e)
 }

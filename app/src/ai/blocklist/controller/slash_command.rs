@@ -1,16 +1,19 @@
 use std::sync::Arc;
 
-use warp_core::features::FeatureFlag;
+use ai_types::{AIConversationId, EntrypointType};
+use warp_errors::report_error;
+use warp_features::FeatureFlag;
 use warpui::{AppContext, ModelContext, SingletonEntity};
 
+use super::response_stream::RecoveryBudget;
 use super::{
-    add_pending_file_attachments, input_context_for_request, parse_context_attachments,
-    BlocklistAIController, BlocklistAIControllerEvent, RequestInput,
+    BlocklistAIController, BlocklistAIControllerEvent, RequestInput, add_pending_file_attachments,
+    input_context_for_request, parse_context_attachments,
 };
-use crate::ai::agent::conversation::AIConversationId;
+use crate::BlocklistAIHistoryModel;
 use crate::ai::agent::{
-    AIAgentContext, AIAgentInput, CancellationReason, CloneRepositoryURL, EntrypointType,
-    InvokeSkillUserQuery, RequestMetadata,
+    AIAgentContext, AIAgentInput, CancellationReason, CloneRepositoryURL, InvokeSkillUserQuery,
+    RequestMetadata,
 };
 use crate::ai::blocklist::agent_view::AgentViewEntryOrigin;
 use crate::ai::blocklist::context_model::{
@@ -19,7 +22,7 @@ use crate::ai::blocklist::context_model::{
 use crate::ai::blocklist::queued_query::{QueuedQueryId, QueuedQueryModel};
 use crate::search::slash_command_menu::static_commands::commands;
 use crate::terminal::input::slash_commands::SlashCommandTrigger;
-use crate::BlocklistAIHistoryModel;
+use crate::workspaces::user_workspaces::ResolvedTeamScope;
 
 pub enum SlashCommandRequest {
     CreateNewProject {
@@ -35,9 +38,6 @@ pub enum SlashCommandRequest {
     },
     Summarize {
         prompt: Option<String>,
-    },
-    FetchReviewComments {
-        repo_path: String,
     },
     /// Invoke a skill.
     InvokeSkill {
@@ -160,7 +160,7 @@ impl SlashCommandRequest {
                 Some(controller.start_new_conversation_for_request(ctx).id())
             }
         }) else {
-            log::error!("Failed to get conversation ID for slash command request");
+            report_error!("Failed to get conversation ID for slash command request");
             return;
         };
 
@@ -181,14 +181,17 @@ impl SlashCommandRequest {
         else {
             return;
         };
+        let task_id = conversation.get_root_task_id().clone();
 
+        let scope = ResolvedTeamScope::from_scope(&controller.team_context(ctx));
         let request_input = RequestInput::for_task(
             inputs,
-            conversation.get_root_task_id().clone(),
+            task_id,
             &controller.active_session,
             controller.get_current_response_initiator(),
             conversation_id,
             controller.terminal_surface_id,
+            &scope,
             ctx,
         );
         let model_id = request_input.model_id.clone();
@@ -201,8 +204,7 @@ impl SlashCommandRequest {
                 is_auto_resume_after_error: false,
             }),
             /*attachments*/ Vec::new(),
-            /*default_to_follow_up_on_success*/ true,
-            /*can_attempt_resume_on_error*/ true,
+            RecoveryBudget::fresh(),
             is_queued_prompt,
             ctx,
         ) {
@@ -224,7 +226,7 @@ impl SlashCommandRequest {
                     });
                 }
             }
-            Err(e) => log::error!("Failed to send agent slash command request: {e:?}"),
+            Err(e) => report_error!(e.context("Failed to send agent slash command request")),
         }
     }
 
@@ -234,13 +236,12 @@ impl SlashCommandRequest {
         app: &AppContext,
     ) -> Option<AIConversationId> {
         match self {
-            Self::Summarize { .. }
-            | Self::CreateEnvironment { .. }
-            | Self::InvokeSkill { .. }
-            | Self::FetchReviewComments { .. } => controller
-                .context_model
-                .as_ref(app)
-                .selected_conversation_id(app),
+            Self::Summarize { .. } | Self::CreateEnvironment { .. } | Self::InvokeSkill { .. } => {
+                controller
+                    .context_model
+                    .as_ref(app)
+                    .selected_conversation_id(app)
+            }
             _ => None,
         }
     }
@@ -290,9 +291,6 @@ impl SlashCommandRequest {
             SlashCommandRequest::Summarize { prompt, .. } => {
                 vec![AIAgentInput::SummarizeConversation { prompt, context }]
             }
-            SlashCommandRequest::FetchReviewComments { repo_path } => {
-                vec![AIAgentInput::FetchReviewComments { repo_path, context }]
-            }
             SlashCommandRequest::InvokeSkill { skill, user_query } => {
                 let user_query = if FeatureFlag::SkillArguments.is_enabled() {
                     let query = user_query
@@ -305,6 +303,7 @@ impl SlashCommandRequest {
                         InvokeSkillUserQuery {
                             referenced_attachments,
                             query,
+                            base: None,
                         }
                     })
                 } else {
@@ -326,7 +325,6 @@ impl SlashCommandRequest {
             SlashCommandRequest::CreateNewProject { .. }
             | SlashCommandRequest::CreateEnvironment { .. }
             | SlashCommandRequest::Summarize { .. }
-            | SlashCommandRequest::FetchReviewComments { .. }
             | SlashCommandRequest::InvokeSkill { .. } => EntrypointType::UserInitiated,
         }
     }

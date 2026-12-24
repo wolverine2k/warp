@@ -7,7 +7,8 @@
 //! kept separate so they can be pushed on independent cadences. The
 //! `DiffStats` / `PrInfo` conversions are reused from `diff_state_proto`.
 
-use super::proto;
+use ::remote_server::proto;
+
 use crate::code_review::diff_state::DiffStats;
 use crate::code_review::git_repo_model::GitStatusMetadata;
 use crate::context_chips::display_chip::GitBranchTrackingStatus;
@@ -18,6 +19,7 @@ impl From<&proto::RepositoryInfo> for RepositoryInfo {
         RepositoryInfo {
             name: info.name.clone(),
             owner: info.owner.clone(),
+            host: info.host.clone(),
         }
     }
 }
@@ -27,6 +29,7 @@ impl From<&RepositoryInfo> for proto::RepositoryInfo {
         proto::RepositoryInfo {
             name: info.name.clone(),
             owner: info.owner.clone(),
+            host: info.host.clone(),
         }
     }
 }

@@ -102,8 +102,7 @@ jobs:
           GIT_RELEASE_TAG="$RELEASE_TAG" \
             script/prepare_bundled_resources \
               "$prepared_dir" \
-              "$CHANNEL" \
-              release-lto
+              "$CHANNEL"
 
       - name: Show sccache stats before cache warm
         if: ${{ vars.WARP_RELEASE_MACOS_SELF_HOSTED != 'true' && !startsWith(runner.name, 'nsc-runner') }}

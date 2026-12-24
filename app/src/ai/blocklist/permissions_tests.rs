@@ -1,36 +1,47 @@
 use std::path::PathBuf;
 
+use ::settings::Setting as _;
+use ai_types::AIConversationId;
+#[cfg(not(target_family = "wasm"))]
+use cloud_object_models::ComputerUsePermission;
+use cloud_object_models::{
+    ActionPermission, AgentModeCommandExecutionPredicate, WriteToPtyPermission,
+};
+use cloud_objects::ids::ServerId;
 use uuid::Uuid;
 use warp_core::execution_mode::ExecutionMode;
+use warp_server_auth::auth_state::AuthStateProvider;
 use warp_util::path::EscapeChar;
-use warpui::{App, EntityId, ModelHandle};
+use warpui::{App, EntityId, ModelHandle, SingletonEntity};
 
 use super::{BlocklistAIHistoryModel, BlocklistAIPermissions};
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
-use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::blocklist::CommandExecutionPermissionAllowedReason;
 use crate::ai::blocklist::permissions::{
     CommandExecutionPermission, CommandExecutionPermissionDeniedReason, FileReadPermission,
     FileReadPermissionAllowedReason, FileReadPermissionDeniedReason, FileWritePermission,
     FileWritePermissionAllowedReason, FileWritePermissionDeniedReason,
 };
-use crate::ai::blocklist::CommandExecutionPermissionAllowedReason;
 use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
-use crate::ai::execution_profiles::{ActionPermission, WriteToPtyPermission};
 use crate::ai::mcp::templatable_manager::TemplatableMCPServerManager;
-use crate::auth::AuthStateProvider;
 use crate::cloud_object::model::persistence::CloudModel;
 use crate::network::NetworkStatus;
 use crate::server::cloud_objects::update_manager::UpdateManager;
 use crate::server::sync_queue::SyncQueue;
-use crate::settings::{AgentModeCommandExecutionPredicate, PrivacySettings};
+use crate::settings::{AISettings, PrivacySettings};
 use crate::terminal::cli_agent_sessions::CLIAgentSessionsModel;
 use crate::test_util::settings::initialize_settings_for_tests_with_mode;
 use crate::workspaces::team_tester::TeamTesterStatus;
-use crate::workspaces::user_workspaces::UserWorkspaces;
-use crate::workspaces::workspace::SandboxedAgentSettings;
+use crate::workspaces::user_workspaces::{TeamContextForOperation, UserWorkspaces};
 use crate::{
     AgentNotificationsModel, GlobalResourceHandles, GlobalResourceHandlesProvider, LaunchMode,
 };
+
+/// The team [`UserWorkspaces::setup_test_workspace`] puts in the test workspace. Tests that
+/// never create one resolve this scope to no team, which is what a real teamless window does.
+fn test_scope() -> TeamContextForOperation {
+    TeamContextForOperation::new_for_test(ServerId::from(2))
+}
 
 struct PermissionsTestState {
     convo_id: AIConversationId,
@@ -48,8 +59,8 @@ fn initialize_permissions_test(app: &mut App) -> PermissionsTestState {
 fn initialize_permissions_test_sandboxed(app: &mut App) -> PermissionsTestState {
     let state = initialize_permissions_test_with_mode(app, ExecutionMode::Sdk, true);
     state.profile_model.update(app, |model, ctx| {
-        let profile_id = *model.default_profile(ctx).id();
-        model.apply_cli_profile_defaults_for_test(profile_id, true, ctx);
+        let profile_id = model.default_profile(ctx).id().clone();
+        model.apply_cli_profile_defaults_for_test(&profile_id, true, ctx);
     });
     state
 }
@@ -62,7 +73,7 @@ fn initialize_permissions_test_with_mode(
     initialize_settings_for_tests_with_mode(app, mode, is_sandboxed);
     let global_resource_handles = GlobalResourceHandles::mock(app);
     app.add_singleton_model(|_| GlobalResourceHandlesProvider::new(global_resource_handles));
-    let history = app.add_singleton_model(|_| BlocklistAIHistoryModel::new(vec![], &[]));
+    let history = app.add_singleton_model(|_| BlocklistAIHistoryModel::new(vec![], vec![], &[]));
     app.add_singleton_model(|_| CLIAgentSessionsModel::new());
     app.add_singleton_model(|_| ActiveAgentViewsModel::new());
     app.add_singleton_model(AgentNotificationsModel::new);
@@ -95,6 +106,196 @@ fn initialize_permissions_test_with_mode(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn execution_computer_use_is_scoped_to_the_terminal() {
+    App::test((), |mut app| async move {
+        let state = initialize_permissions_test(&mut app);
+        let other_terminal = EntityId::new();
+        let initial_profile = state.profile_model.read(&app, |profiles, ctx| {
+            profiles
+                .active_profile(Some(state.terminal_view_id), ctx)
+                .data()
+                .clone()
+        });
+        state.profile_model.update(&mut app, |profiles, ctx| {
+            profiles.set_session_computer_use(state.terminal_view_id, true, ctx);
+        });
+        state.permissions.read(&app, |permissions, ctx| {
+            assert_eq!(
+                permissions.get_computer_use_setting(
+                    Some(state.terminal_view_id),
+                    &test_scope(),
+                    ctx
+                ),
+                ComputerUsePermission::AlwaysAllow
+            );
+            assert_ne!(
+                permissions.get_computer_use_setting(Some(other_terminal), &test_scope(), ctx),
+                ComputerUsePermission::AlwaysAllow
+            );
+        });
+        state.profile_model.read(&app, |profiles, ctx| {
+            assert_eq!(
+                profiles
+                    .active_profile(Some(state.terminal_view_id), ctx)
+                    .data()
+                    .computer_use_model,
+                initial_profile.computer_use_model
+            );
+            assert_eq!(
+                profiles
+                    .active_profile(Some(state.terminal_view_id), ctx)
+                    .data()
+                    .computer_use,
+                initial_profile.computer_use
+            );
+        });
+        state.profile_model.update(&mut app, |profiles, ctx| {
+            profiles.clear_session_computer_use(state.terminal_view_id, ctx);
+        });
+        state.permissions.read(&app, |permissions, ctx| {
+            assert_eq!(
+                permissions.get_computer_use_setting(
+                    Some(state.terminal_view_id),
+                    &test_scope(),
+                    ctx
+                ),
+                initial_profile.computer_use
+            );
+            assert_eq!(
+                permissions
+                    .active_permissions_profile(Some(state.terminal_view_id), &test_scope(), ctx)
+                    .computer_use_model,
+                initial_profile.computer_use_model
+            );
+        });
+    })
+}
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn workspace_computer_use_policy_overrides_session_selection() {
+    App::test((), |mut app| async move {
+        let state = initialize_permissions_test(&mut app);
+        state.profile_model.update(&mut app, |profiles, ctx| {
+            profiles.set_session_computer_use(state.terminal_view_id, true, ctx);
+        });
+        state.user_workspaces.update(&mut app, |workspaces, ctx| {
+            workspaces.setup_test_workspace(ctx);
+            workspaces.update_ai_autonomy_settings(
+                |settings| settings.computer_use_setting = Some(ComputerUsePermission::Never),
+                ctx,
+            );
+        });
+        state.permissions.read(&app, |permissions, ctx| {
+            assert_eq!(
+                permissions.get_computer_use_setting(
+                    Some(state.terminal_view_id),
+                    &test_scope(),
+                    ctx
+                ),
+                ComputerUsePermission::Never
+            );
+        });
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn workspace_computer_use_policy_cannot_enable_unprompted_use_the_session_declined() {
+    App::test((), |mut app| async move {
+        let state = initialize_permissions_test(&mut app);
+        let allowed_without_asking = |app: &App| {
+            state.permissions.read(app, |permissions, ctx| {
+                permissions.computer_use_allowed_without_asking(
+                    state.terminal_view_id,
+                    &test_scope(),
+                    ctx,
+                )
+            })
+        };
+        let set_policy = |app: &mut App, policy| {
+            state.user_workspaces.update(app, |workspaces, ctx| {
+                workspaces.update_ai_autonomy_settings(
+                    |settings| settings.computer_use_setting = policy,
+                    ctx,
+                );
+            });
+        };
+        let set_session = |app: &mut App, enabled| {
+            state.profile_model.update(app, |profiles, ctx| {
+                profiles.set_session_computer_use(state.terminal_view_id, enabled, ctx);
+            });
+        };
+        state.user_workspaces.update(&mut app, |workspaces, ctx| {
+            workspaces.setup_test_workspace(ctx);
+        });
+
+        set_session(&mut app, false);
+        set_policy(&mut app, Some(ComputerUsePermission::AlwaysAllow));
+        state.permissions.read(&app, |permissions, ctx| {
+            assert_eq!(
+                permissions.get_computer_use_setting(
+                    Some(state.terminal_view_id),
+                    &test_scope(),
+                    ctx
+                ),
+                ComputerUsePermission::AlwaysAllow
+            );
+        });
+        assert!(!allowed_without_asking(&app));
+
+        set_session(&mut app, true);
+        assert!(allowed_without_asking(&app));
+
+        set_policy(&mut app, Some(ComputerUsePermission::AlwaysAsk));
+        assert!(!allowed_without_asking(&app));
+        set_policy(&mut app, Some(ComputerUsePermission::Never));
+        assert!(!allowed_without_asking(&app));
+
+        set_policy(&mut app, None);
+        assert!(allowed_without_asking(&app));
+        set_session(&mut app, false);
+        assert!(!allowed_without_asking(&app));
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn unprompted_computer_use_follows_the_profile_without_a_session_selection() {
+    App::test((), |mut app| async move {
+        let state = initialize_permissions_test(&mut app);
+        let allowed_without_asking = |app: &App| {
+            state.permissions.read(app, |permissions, ctx| {
+                permissions.computer_use_allowed_without_asking(
+                    state.terminal_view_id,
+                    &test_scope(),
+                    ctx,
+                )
+            })
+        };
+        let set_profile = |app: &mut App, permission| {
+            state.profile_model.update(app, |profiles, ctx| {
+                let profile_id = profiles.default_profile(ctx).id().clone();
+                profiles.set_computer_use(&profile_id, &permission, ctx);
+            });
+        };
+        state.user_workspaces.update(&mut app, |workspaces, ctx| {
+            workspaces.setup_test_workspace(ctx);
+            workspaces.update_ai_autonomy_settings(
+                |settings| settings.computer_use_setting = Some(ComputerUsePermission::AlwaysAllow),
+                ctx,
+            );
+        });
+
+        set_profile(&mut app, ComputerUsePermission::AlwaysAsk);
+        assert!(!allowed_without_asking(&app));
+
+        set_profile(&mut app, ComputerUsePermission::AlwaysAllow);
+        assert!(allowed_without_asking(&app));
+    })
+}
+
 #[test]
 fn test_can_read_files_empty_paths() {
     App::test((), |mut app| async move {
@@ -110,6 +311,7 @@ fn test_can_read_files_empty_paths() {
                 &convo_id,
                 vec![],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -135,7 +337,7 @@ fn test_can_read_files_workspace_settings_override_profile() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.set_read_files(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAllow,
                 ctx,
             );
@@ -146,6 +348,7 @@ fn test_can_read_files_workspace_settings_override_profile() {
                 &convo_id,
                 vec![PathBuf::from("/test/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -173,6 +376,7 @@ fn test_can_read_files_workspace_settings_override_profile() {
                 &convo_id,
                 vec![PathBuf::from("/test/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -202,12 +406,12 @@ fn test_can_read_files_profile_workspace_allowlist_interaction() {
         // Set up profile with allowlist and AlwaysAsk
         profile_model.update(&mut app, |model, ctx| {
             model.set_read_files(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAsk,
                 ctx,
             );
             model.add_to_directory_allowlist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &PathBuf::from("/profile/allowed"),
                 ctx,
             );
@@ -219,6 +423,7 @@ fn test_can_read_files_profile_workspace_allowlist_interaction() {
                 &convo_id,
                 vec![PathBuf::from("/profile/allowed/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -232,6 +437,7 @@ fn test_can_read_files_profile_workspace_allowlist_interaction() {
                 &convo_id,
                 vec![PathBuf::from("/not/allowed/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -259,6 +465,7 @@ fn test_can_read_files_profile_workspace_allowlist_interaction() {
                 &convo_id,
                 vec![PathBuf::from("/profile/allowed/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -286,6 +493,7 @@ fn test_can_read_files_profile_workspace_allowlist_interaction() {
                 &convo_id,
                 vec![PathBuf::from("/workspace/allowed/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -299,6 +507,7 @@ fn test_can_read_files_profile_workspace_allowlist_interaction() {
                 &convo_id,
                 vec![PathBuf::from("/profile/allowed/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -312,6 +521,7 @@ fn test_can_read_files_profile_workspace_allowlist_interaction() {
                 &convo_id,
                 vec![PathBuf::from("/not/allowed/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -337,14 +547,15 @@ fn test_can_write_files() {
         // Test AgentDecides setting
         profile_model.update(&mut app, |model, ctx| {
             model.set_apply_code_diffs(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AgentDecides,
                 ctx,
             );
         });
 
         permissions.read(&app, |model, ctx| {
-            let result = model.can_write_files(&convo_id, &[], Some(terminal_view_id), ctx);
+            let result =
+                model.can_write_files(&convo_id, &[], Some(terminal_view_id), &test_scope(), ctx);
             assert!(!result.is_allowed());
             assert!(
                 matches!(
@@ -358,14 +569,15 @@ fn test_can_write_files() {
         // Test AlwaysAllow setting
         profile_model.update(&mut app, |model, ctx| {
             model.set_apply_code_diffs(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAllow,
                 ctx,
             );
         });
 
         permissions.read(&app, |model, ctx| {
-            let result = model.can_write_files(&convo_id, &[], Some(terminal_view_id), ctx);
+            let result =
+                model.can_write_files(&convo_id, &[], Some(terminal_view_id), &test_scope(), ctx);
             assert!(result.is_allowed());
             assert!(matches!(
                 result,
@@ -378,14 +590,15 @@ fn test_can_write_files() {
         // Test AlwaysAsk setting
         profile_model.update(&mut app, |model, ctx| {
             model.set_apply_code_diffs(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAsk,
                 ctx,
             );
         });
 
         permissions.read(&app, |model, ctx| {
-            let result = model.can_write_files(&convo_id, &[], Some(terminal_view_id), ctx);
+            let result =
+                model.can_write_files(&convo_id, &[], Some(terminal_view_id), &test_scope(), ctx);
             assert!(!result.is_allowed());
             assert!(matches!(
                 result,
@@ -410,7 +623,7 @@ fn test_can_write_files_workspace_settings_override_profile() {
         // Set profile to AlwaysAllow
         profile_model.update(&mut app, |model, ctx| {
             model.set_apply_code_diffs(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAllow,
                 ctx,
             );
@@ -418,7 +631,8 @@ fn test_can_write_files_workspace_settings_override_profile() {
 
         // Test that profile setting is respected when no workspace setting
         permissions.read(&app, |model, ctx| {
-            let result = model.can_write_files(&convo_id, &[], Some(terminal_view_id), ctx);
+            let result =
+                model.can_write_files(&convo_id, &[], Some(terminal_view_id), &test_scope(), ctx);
             assert!(result.is_allowed());
             assert!(matches!(
                 result,
@@ -441,7 +655,8 @@ fn test_can_write_files_workspace_settings_override_profile() {
 
         // Test that workspace setting overrides profile
         permissions.read(&app, |model, ctx| {
-            let result = model.can_write_files(&convo_id, &[], Some(terminal_view_id), ctx);
+            let result =
+                model.can_write_files(&convo_id, &[], Some(terminal_view_id), &test_scope(), ctx);
             assert!(!result.is_allowed());
             assert!(matches!(
                 result,
@@ -465,7 +680,7 @@ fn test_can_write_files_mcp_config_always_denied() {
         // Even with AlwaysAllow, writing to an MCP config must be denied.
         profile_model.update(&mut app, |model, ctx| {
             model.set_apply_code_diffs(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAllow,
                 ctx,
             );
@@ -483,6 +698,7 @@ fn test_can_write_files_mcp_config_always_denied() {
                     &convo_id,
                     std::slice::from_ref(&path),
                     Some(terminal_view_id),
+                    &test_scope(),
                     ctx,
                 );
                 assert!(
@@ -502,6 +718,122 @@ fn test_can_write_files_mcp_config_always_denied() {
 }
 
 #[test]
+fn cloud_mcp_config_writes_follow_profile_permissions() {
+    App::test((), |mut app| async move {
+        let state = initialize_permissions_test_sandboxed(&mut app);
+
+        state.permissions.read(&app, |permissions, ctx| {
+            let result = permissions.can_write_files(
+                &state.convo_id,
+                &[PathBuf::from("/project/.warp/.mcp.json")],
+                Some(state.terminal_view_id),
+                &test_scope(),
+                ctx,
+            );
+            assert!(
+                matches!(
+                    result,
+                    FileWritePermission::Allowed(
+                        FileWritePermissionAllowedReason::AutowriteSettingEnabled
+                    )
+                ),
+                "expected cloud profile auto-write, got {result:?}"
+            );
+        });
+    })
+}
+
+#[test]
+fn cloud_auto_approve_allows_mcp_config_writes() {
+    App::test((), |mut app| async move {
+        let state = initialize_permissions_test_sandboxed(&mut app);
+        state.profile_model.update(&mut app, |profiles, ctx| {
+            profiles.set_apply_code_diffs(
+                profiles
+                    .active_profile(Some(state.terminal_view_id), ctx)
+                    .id(),
+                &ActionPermission::AlwaysAsk,
+                ctx,
+            );
+        });
+        state.history.update(&mut app, |history, ctx| {
+            history.toggle_autoexecute_override(&state.convo_id, state.terminal_view_id, ctx);
+        });
+
+        state.permissions.read(&app, |permissions, ctx| {
+            let result = permissions.can_write_files(
+                &state.convo_id,
+                &[PathBuf::from("/project/.warp/.mcp.json")],
+                Some(state.terminal_view_id),
+                &test_scope(),
+                ctx,
+            );
+            assert!(
+                matches!(
+                    result,
+                    FileWritePermission::Allowed(FileWritePermissionAllowedReason::RunToCompletion)
+                ),
+                "expected cloud auto-approval, got {result:?}"
+            );
+        });
+    })
+}
+
+#[test]
+fn local_app_auto_approve_requires_mcp_config_approval() {
+    App::test((), |mut app| async move {
+        let state = initialize_permissions_test(&mut app);
+        state.history.update(&mut app, |history, ctx| {
+            history.toggle_autoexecute_override(&state.convo_id, state.terminal_view_id, ctx);
+        });
+
+        state.permissions.read(&app, |permissions, ctx| {
+            let result = permissions.can_write_files(
+                &state.convo_id,
+                &[PathBuf::from("/project/.warp/.mcp.json")],
+                Some(state.terminal_view_id),
+                &test_scope(),
+                ctx,
+            );
+            assert!(
+                matches!(
+                    result,
+                    FileWritePermission::Denied(FileWritePermissionDeniedReason::ProtectedPath)
+                ),
+                "expected local app path protection, got {result:?}"
+            );
+        });
+    })
+}
+
+#[test]
+fn local_cli_auto_approve_requires_mcp_config_approval() {
+    App::test((), |mut app| async move {
+        let state = initialize_permissions_test_with_mode(&mut app, ExecutionMode::Sdk, false);
+        state.history.update(&mut app, |history, ctx| {
+            history.toggle_autoexecute_override(&state.convo_id, state.terminal_view_id, ctx);
+        });
+
+        state.permissions.read(&app, |permissions, ctx| {
+            let result = permissions.can_write_files(
+                &state.convo_id,
+                &[PathBuf::from("/project/.warp/.mcp.json")],
+                Some(state.terminal_view_id),
+                &test_scope(),
+                ctx,
+            );
+            assert!(
+                matches!(
+                    result,
+                    FileWritePermission::Denied(FileWritePermissionDeniedReason::ProtectedPath)
+                ),
+                "expected local CLI path protection, got {result:?}"
+            );
+        });
+    })
+}
+
+#[test]
 fn test_can_autoexecute_command_workspace_settings_override_profile() {
     App::test((), |mut app| async move {
         let PermissionsTestState {
@@ -516,7 +848,7 @@ fn test_can_autoexecute_command_workspace_settings_override_profile() {
         // Set profile to AlwaysAllow
         profile_model.update(&mut app, |model, ctx| {
             model.set_execute_commands(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAllow,
                 ctx,
             );
@@ -531,6 +863,7 @@ fn test_can_autoexecute_command_workspace_settings_override_profile() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -562,6 +895,7 @@ fn test_can_autoexecute_command_workspace_settings_override_profile() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -590,7 +924,7 @@ fn test_can_autoexecute_command_denylist_precedence() {
         // Set up profile with denylist
         profile_model.update(&mut app, |model, ctx| {
             model.add_to_command_denylist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &AgentModeCommandExecutionPredicate::new_regex("rm .*").unwrap(),
                 ctx,
             );
@@ -605,6 +939,7 @@ fn test_can_autoexecute_command_denylist_precedence() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -621,11 +956,9 @@ fn test_can_autoexecute_command_denylist_precedence() {
             model.setup_test_workspace(ctx);
             model.update_ai_autonomy_settings(
                 |settings| {
-                    settings.execute_commands_denylist =
-                        Some(vec![AgentModeCommandExecutionPredicate::new_regex(
-                            "git .*",
-                        )
-                        .unwrap()]);
+                    settings.execute_commands_denylist = Some(vec![
+                        AgentModeCommandExecutionPredicate::new_regex("git .*").unwrap(),
+                    ]);
                 },
                 ctx,
             );
@@ -640,6 +973,7 @@ fn test_can_autoexecute_command_denylist_precedence() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -657,6 +991,7 @@ fn test_can_autoexecute_command_denylist_precedence() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(
@@ -684,10 +1019,13 @@ fn test_can_autoexecute_command_denylist_matches_env_prefixed_commands() {
         } = initialize_permissions_test(&mut app);
 
         profile_model.update(&mut app, |model, ctx| {
-            let profile_id = *model.active_profile(Some(terminal_view_id), ctx).id();
-            model.set_execute_commands(profile_id, &ActionPermission::AlwaysAllow, ctx);
+            let profile_id = model
+                .active_profile(Some(terminal_view_id), ctx)
+                .id()
+                .clone();
+            model.set_execute_commands(&profile_id, &ActionPermission::AlwaysAllow, ctx);
             model.add_to_command_denylist(
-                profile_id,
+                &profile_id,
                 &AgentModeCommandExecutionPredicate::new_regex("rm .*").unwrap(),
                 ctx,
             );
@@ -706,6 +1044,7 @@ fn test_can_autoexecute_command_denylist_matches_env_prefixed_commands() {
                     false,
                     None,
                     Some(terminal_view_id),
+                    &test_scope(),
                     ctx,
                 );
                 assert!(
@@ -728,6 +1067,7 @@ fn test_can_autoexecute_command_denylist_matches_env_prefixed_commands() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(matches!(
@@ -755,12 +1095,12 @@ fn test_can_autoexecute_command_allowlist_precedence() {
         // Set up profile with AlwaysAsk and allowlist
         profile_model.update(&mut app, |model, ctx| {
             model.set_execute_commands(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAsk,
                 ctx,
             );
             model.add_to_command_allowlist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &AgentModeCommandExecutionPredicate::new_regex("git .*").unwrap(),
                 ctx,
             );
@@ -775,6 +1115,7 @@ fn test_can_autoexecute_command_allowlist_precedence() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -810,6 +1151,7 @@ fn test_can_autoexecute_command_allowlist_precedence() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -828,6 +1170,7 @@ fn test_can_autoexecute_command_allowlist_precedence() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -845,6 +1188,7 @@ fn test_can_autoexecute_command_allowlist_precedence() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(
@@ -861,7 +1205,83 @@ fn test_can_autoexecute_command_allowlist_precedence() {
 }
 
 #[test]
-fn test_can_autoexecute_command_denylist_beats_run_to_completion() {
+fn test_can_autoexecute_command_auto_approve_bypasses_user_denylist_but_not_workspace_denylist() {
+    App::test((), |mut app| async move {
+        let PermissionsTestState {
+            convo_id,
+            permissions,
+            history,
+            profile_model,
+            terminal_view_id,
+            user_workspaces,
+            ..
+        } = initialize_permissions_test(&mut app);
+
+        // Add a denylist rule that matches the test command.
+        profile_model.update(&mut app, |model, ctx| {
+            model.add_to_command_denylist(
+                model.active_profile(Some(terminal_view_id), ctx).id(),
+                &AgentModeCommandExecutionPredicate::new_regex("rm .*").unwrap(),
+                ctx,
+            );
+        });
+
+        user_workspaces.update(&mut app, |model, ctx| {
+            model.setup_test_workspace(ctx);
+            model.update_ai_autonomy_settings(
+                |settings| {
+                    settings.execute_commands_denylist = Some(vec![
+                        AgentModeCommandExecutionPredicate::new_regex("git .*").unwrap(),
+                    ]);
+                },
+                ctx,
+            );
+        });
+        // Enable auto-approve for this conversation.
+        history.update(&mut app, |history, ctx| {
+            history.toggle_autoexecute_override(&convo_id, terminal_view_id, ctx);
+        });
+
+        permissions.read(&app, |model, ctx| {
+            let user_denylisted = model.can_autoexecute_command(
+                &convo_id,
+                "rm important.txt",
+                EscapeChar::Backslash,
+                false,
+                None,
+                Some(terminal_view_id),
+                &test_scope(),
+                ctx,
+            );
+            assert!(matches!(
+                user_denylisted,
+                CommandExecutionPermission::Allowed(
+                    CommandExecutionPermissionAllowedReason::RunToCompletion
+                )
+            ));
+
+            let workspace_denylisted = model.can_autoexecute_command(
+                &convo_id,
+                "git status",
+                EscapeChar::Backslash,
+                false,
+                None,
+                Some(terminal_view_id),
+                &test_scope(),
+                ctx,
+            );
+            assert!(matches!(
+                workspace_denylisted,
+                CommandExecutionPermission::Denied(
+                    CommandExecutionPermissionDeniedReason::ExplicitlyDenylisted
+                )
+            ));
+        });
+    })
+}
+
+#[test]
+fn test_can_autoexecute_command_auto_approve_respects_local_denylist_when_bypass_disabled() {
     App::test((), |mut app| async move {
         let PermissionsTestState {
             convo_id,
@@ -872,36 +1292,57 @@ fn test_can_autoexecute_command_denylist_beats_run_to_completion() {
             ..
         } = initialize_permissions_test(&mut app);
 
-        // Add a denylist rule that matches the test command.
         profile_model.update(&mut app, |model, ctx| {
             model.add_to_command_denylist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &AgentModeCommandExecutionPredicate::new_regex("rm .*").unwrap(),
                 ctx,
             );
         });
-
-        // Toggle run-to-completion override for this conversation.
+        app.update(|ctx| {
+            AISettings::handle(ctx).update(ctx, |settings, ctx| {
+                settings
+                    .auto_approve_bypasses_command_denylist
+                    .set_value(false, ctx)
+                    .expect("setting should update");
+            });
+        });
         history.update(&mut app, |history, ctx| {
             history.toggle_autoexecute_override(&convo_id, terminal_view_id, ctx);
         });
 
-        // Despite run-to-completion, denylist must take precedence and deny execution.
         permissions.read(&app, |model, ctx| {
-            let result = model.can_autoexecute_command(
+            let denied = model.can_autoexecute_command(
                 &convo_id,
                 "rm important.txt",
                 EscapeChar::Backslash,
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
-            assert!(!result.is_allowed());
             assert!(matches!(
-                result,
+                denied,
                 CommandExecutionPermission::Denied(
                     CommandExecutionPermissionDeniedReason::ExplicitlyDenylisted
+                )
+            ));
+
+            let allowed = model.can_autoexecute_command(
+                &convo_id,
+                "echo hello",
+                EscapeChar::Backslash,
+                false,
+                None,
+                Some(terminal_view_id),
+                &test_scope(),
+                ctx,
+            );
+            assert!(matches!(
+                allowed,
+                CommandExecutionPermission::Allowed(
+                    CommandExecutionPermissionAllowedReason::RunToCompletion
                 )
             ));
         });
@@ -909,7 +1350,7 @@ fn test_can_autoexecute_command_denylist_beats_run_to_completion() {
 }
 
 #[test]
-fn test_can_autoexecute_command_run_to_completion_allows_non_denylisted() {
+fn test_can_autoexecute_command_auto_approve_allows_non_denylisted() {
     App::test((), |mut app| async move {
         let PermissionsTestState {
             convo_id,
@@ -919,12 +1360,12 @@ fn test_can_autoexecute_command_run_to_completion_allows_non_denylisted() {
             ..
         } = initialize_permissions_test(&mut app);
 
-        // Enable run-to-completion override for the conversation.
+        // Enable auto-approve for the conversation.
         history.update(&mut app, |history, ctx| {
             history.toggle_autoexecute_override(&convo_id, terminal_view_id, ctx);
         });
 
-        // Since the command is not denylisted, the override should allow execution with RunToCompletion.
+        // Auto-approve should still allow commands that are not denylisted.
         permissions.read(&app, |model, ctx| {
             let result = model.can_autoexecute_command(
                 &convo_id,
@@ -933,6 +1374,7 @@ fn test_can_autoexecute_command_run_to_completion_allows_non_denylisted() {
                 true,        // read-only command
                 Some(false), // not risky
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(result.is_allowed());
@@ -961,7 +1403,7 @@ fn test_can_write_to_pty() {
         // Set profile to AlwaysAllow
         profile_model.update(&mut app, |model, ctx| {
             model.set_write_to_pty(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &WriteToPtyPermission::AlwaysAllow,
                 ctx,
             );
@@ -969,7 +1411,8 @@ fn test_can_write_to_pty() {
 
         // Test that profile setting is respected when no workspace setting
         permissions.read(&app, |model, ctx| {
-            let result = model.can_write_to_pty(&convo_id, Some(terminal_view_id), ctx);
+            let result =
+                model.can_write_to_pty(&convo_id, Some(terminal_view_id), &test_scope(), ctx);
             assert_eq!(result, WriteToPtyPermission::AlwaysAllow);
         });
 
@@ -986,7 +1429,8 @@ fn test_can_write_to_pty() {
 
         // Test that workspace setting overrides profile
         permissions.read(&app, |model, ctx| {
-            let result = model.can_write_to_pty(&convo_id, Some(terminal_view_id), ctx);
+            let result =
+                model.can_write_to_pty(&convo_id, Some(terminal_view_id), &test_scope(), ctx);
             assert_eq!(result, WriteToPtyPermission::AlwaysAsk);
         });
     })
@@ -1007,7 +1451,7 @@ fn test_can_use_mcp_server_always_allow_no_denylist() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.set_mcp_permissions(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAllow,
                 ctx,
             );
@@ -1043,12 +1487,12 @@ fn test_can_use_mcp_server_always_allow_with_denylist() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.set_mcp_permissions(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAllow,
                 ctx,
             );
             model.add_to_mcp_denylist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &server_uuid,
                 ctx,
             );
@@ -1089,12 +1533,12 @@ fn test_can_use_mcp_server_always_ask_with_allowlist() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.set_mcp_permissions(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAsk,
                 ctx,
             );
             model.add_to_mcp_allowlist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &server_uuid,
                 ctx,
             );
@@ -1136,17 +1580,17 @@ fn test_can_use_mcp_server_always_ask_denylist_overrides_allowlist() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.set_mcp_permissions(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AlwaysAsk,
                 ctx,
             );
             model.add_to_mcp_allowlist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &server_uuid,
                 ctx,
             );
             model.add_to_mcp_denylist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &server_uuid,
                 ctx,
             );
@@ -1180,12 +1624,12 @@ fn test_can_use_mcp_server_agent_decides() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.set_mcp_permissions(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AgentDecides,
                 ctx,
             );
             model.add_to_mcp_allowlist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &server_uuid,
                 ctx,
             );
@@ -1225,17 +1669,17 @@ fn test_can_use_mcp_server_agent_decides_denylist_overrides_allowlist() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.set_mcp_permissions(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &ActionPermission::AgentDecides,
                 ctx,
             );
             model.add_to_mcp_allowlist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &server_uuid,
                 ctx,
             );
             model.add_to_mcp_denylist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &server_uuid,
                 ctx,
             );
@@ -1279,7 +1723,8 @@ fn test_sandboxed_mode_allows_read_write_files() {
         // In sandboxed mode the workspace read/write restrictions are bypassed,
         // so the profile's AlwaysAllow setting takes effect.
         permissions.read(&app, |model, ctx| {
-            let result = model.can_write_files(&convo_id, &[], Some(terminal_view_id), ctx);
+            let result =
+                model.can_write_files(&convo_id, &[], Some(terminal_view_id), &test_scope(), ctx);
             assert!(
                 result.is_allowed(),
                 "write files should be allowed in sandboxed mode (workspace restriction bypassed)"
@@ -1295,6 +1740,7 @@ fn test_sandboxed_mode_allows_read_write_files() {
                 &convo_id,
                 vec![PathBuf::from("/test/file.txt")],
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(
@@ -1316,6 +1762,7 @@ fn test_sandboxed_denylist_used_in_sandboxed_mode() {
     App::test((), |mut app| async move {
         let PermissionsTestState {
             convo_id,
+            history,
             permissions,
             user_workspaces,
             terminal_view_id,
@@ -1327,27 +1774,32 @@ fn test_sandboxed_denylist_used_in_sandboxed_mode() {
             // Regular workspace denylist blocks "git .*".
             model.update_ai_autonomy_settings(
                 |settings| {
-                    settings.execute_commands_denylist =
-                        Some(vec![AgentModeCommandExecutionPredicate::new_regex(
-                            "git .*",
-                        )
-                        .unwrap()]);
+                    settings.execute_commands_denylist = Some(vec![
+                        AgentModeCommandExecutionPredicate::new_regex("git .*").unwrap(),
+                    ]);
                 },
                 ctx,
             );
-            // Sandboxed denylist blocks "rm .*" instead.
-            model.update_sandboxed_agent_settings(
-                |settings| {
-                    *settings = Some(SandboxedAgentSettings {
-                        execute_commands_denylist: Some(vec![
-                            AgentModeCommandExecutionPredicate::new_regex("rm .*").unwrap(),
-                        ]),
-                    });
+            // The team's sandboxed denylist blocks "rm .*" instead.
+            model.update_team_sandboxed_agent_denylist(
+                |denylist| {
+                    denylist.values = vec!["rm .*".to_string()];
                 },
                 ctx,
             );
         });
 
+        history.update(&mut app, |history, ctx| {
+            history.toggle_autoexecute_override(&convo_id, terminal_view_id, ctx);
+        });
+        app.update(|ctx| {
+            AISettings::handle(ctx).update(ctx, |settings, ctx| {
+                settings
+                    .auto_approve_bypasses_command_denylist
+                    .set_value(false, ctx)
+                    .expect("setting should update");
+            });
+        });
         permissions.read(&app, |model, ctx| {
             // "git status" should be allowed: the regular denylist is not consulted in
             // sandboxed mode, so only the sandboxed denylist ("rm .*") applies.
@@ -1358,12 +1810,15 @@ fn test_sandboxed_denylist_used_in_sandboxed_mode() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
-            assert!(
-                result.is_allowed(),
-                "git status should be allowed in sandboxed mode (regular denylist bypassed)"
-            );
+            assert!(matches!(
+                result,
+                CommandExecutionPermission::Allowed(
+                    CommandExecutionPermissionAllowedReason::RunToCompletion
+                )
+            ));
 
             // "rm file.txt" should be denied by the sandboxed denylist.
             let result = model.can_autoexecute_command(
@@ -1373,6 +1828,7 @@ fn test_sandboxed_denylist_used_in_sandboxed_mode() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -1404,7 +1860,7 @@ fn test_merged_denylist_deduplication() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.add_to_command_denylist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &rm_predicate,
                 ctx,
             );
@@ -1424,7 +1880,8 @@ fn test_merged_denylist_deduplication() {
         });
 
         permissions.read(&app, |model, ctx| {
-            let denylist = model.get_execute_commands_denylist(ctx, Some(terminal_view_id));
+            let denylist =
+                model.get_execute_commands_denylist(Some(terminal_view_id), &test_scope(), ctx);
             let rm_count = denylist.iter().filter(|p| p.to_string() == "rm .*").count();
             assert_eq!(rm_count, 1, "duplicate entries should be deduplicated");
             assert!(
@@ -1445,7 +1902,8 @@ fn test_get_org_execute_commands_denylist() {
         } = initialize_permissions_test(&mut app);
 
         permissions.read(&app, |_, ctx| {
-            let org_list = BlocklistAIPermissions::get_org_execute_commands_denylist(ctx);
+            let org_list =
+                BlocklistAIPermissions::get_org_execute_commands_denylist(&test_scope(), ctx);
             assert!(org_list.is_empty());
         });
 
@@ -1453,18 +1911,17 @@ fn test_get_org_execute_commands_denylist() {
             model.setup_test_workspace(ctx);
             model.update_ai_autonomy_settings(
                 |settings| {
-                    settings.execute_commands_denylist =
-                        Some(vec![AgentModeCommandExecutionPredicate::new_regex(
-                            "git .*",
-                        )
-                        .unwrap()]);
+                    settings.execute_commands_denylist = Some(vec![
+                        AgentModeCommandExecutionPredicate::new_regex("git .*").unwrap(),
+                    ]);
                 },
                 ctx,
             );
         });
 
         permissions.read(&app, |_, ctx| {
-            let org_list = BlocklistAIPermissions::get_org_execute_commands_denylist(ctx);
+            let org_list =
+                BlocklistAIPermissions::get_org_execute_commands_denylist(&test_scope(), ctx);
             assert_eq!(org_list.len(), 1);
             assert_eq!(org_list[0].to_string(), "git .*");
         });
@@ -1485,7 +1942,7 @@ fn test_empty_org_denylist_allows_user_entries() {
 
         profile_model.update(&mut app, |model, ctx| {
             model.add_to_command_denylist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &AgentModeCommandExecutionPredicate::new_regex("rm .*").unwrap(),
                 ctx,
             );
@@ -1509,6 +1966,7 @@ fn test_empty_org_denylist_allows_user_entries() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(
@@ -1533,7 +1991,7 @@ fn test_denylist_matches_multiline_commands() {
         // Add denylist rule for rm
         profile_model.update(&mut app, |model, ctx| {
             model.add_to_command_denylist(
-                *model.active_profile(Some(terminal_view_id), ctx).id(),
+                model.active_profile(Some(terminal_view_id), ctx).id(),
                 &AgentModeCommandExecutionPredicate::new_regex("rm .*").unwrap(),
                 ctx,
             );
@@ -1548,6 +2006,7 @@ fn test_denylist_matches_multiline_commands() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(!result.is_allowed());
@@ -1568,6 +2027,7 @@ fn test_denylist_matches_multiline_commands() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(
@@ -1591,6 +2051,7 @@ fn test_denylist_matches_multiline_commands() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(
@@ -1614,6 +2075,7 @@ fn test_denylist_matches_multiline_commands() {
                 false,
                 None,
                 Some(terminal_view_id),
+                &test_scope(),
                 ctx,
             );
             assert!(

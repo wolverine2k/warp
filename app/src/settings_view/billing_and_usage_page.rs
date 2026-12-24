@@ -2,17 +2,24 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ::ai::api_keys::{ApiKeyManager, ApiKeyManagerEvent};
 use chrono::Local;
+use cloud_objects::ids::ServerId;
 use itertools::Itertools;
 use markdown_parser::{FormattedText, FormattedTextFragment, FormattedTextLine};
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
 use settings::Setting;
 use thousands::Separable;
-use warp_core::features::FeatureFlag;
+use warp_core::send_telemetry_from_ctx;
 use warp_core::ui::appearance::Appearance;
+use warp_core::ui::icons::Icon;
 use warp_core::ui::theme::Fill;
+use warp_core::ui::theme::color::internal_colors;
+use warp_features::FeatureFlag;
 use warp_graphql::billing::AddonCreditsOption;
+use warp_server_auth::auth_state::{AuthState, AuthStateProvider};
+use warp_server_auth::user_uid::UserUid;
 use warpui::elements::{
     Align, Border, ChildAnchor, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Empty,
     Flex, FormattedTextElement, HighlightedHyperlink, Hoverable, HyperlinkUrl, MainAxisAlignment,
@@ -27,43 +34,46 @@ use warpui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
 use warpui::ui_components::switch::SwitchStateHandle;
 use warpui::{
     AppContext, Element, Entity, ModelHandle, SingletonEntity, TypedActionView, UpdateView, View,
-    ViewContext, ViewHandle,
+    ViewContext, ViewHandle, WeakViewHandle,
 };
 
+use super::SettingsSection;
 use super::admin_actions::AdminActions;
+use super::billing_and_usage::chatgpt_usage_card::{
+    chatgpt_manage_usage_button, render_chatgpt_usage_card,
+};
+use super::billing_and_usage::included_usage_pool::render_included_usage_card;
 use super::billing_and_usage::overage_limit_modal::{SpendingLimitModal, SpendingLimitModalEvent};
 use super::billing_and_usage::usage_history_entry::UsageHistoryEntry;
 use super::billing_and_usage::usage_history_model::UsageHistoryModel;
 use super::settings_page::{
-    build_sub_header, render_body_item, render_customer_type_badge, render_info_icon,
-    AdditionalInfo, HEADER_PADDING,
+    AdditionalInfo, HEADER_PADDING, build_sub_header, render_body_item, render_customer_type_badge,
+    render_info_icon,
 };
-use super::SettingsSection;
+use crate::WorkspaceAction;
 use crate::ai::AIRequestUsageModel;
+use crate::ai::blocklist::view_util::{format_dollars, usage_display_unit};
+use crate::auth::AuthManager;
 use crate::auth::auth_manager::LoginGatedFeature;
-use crate::auth::auth_state::AuthState;
 use crate::auth::auth_view_modal::AuthViewVariant;
-use crate::auth::{AuthManager, AuthStateProvider, UserUid};
 use crate::menu::{Event as MenuEvent, Menu, MenuItem, MenuItemFields};
 use crate::modal::{Modal, ModalEvent, ModalViewState};
+use crate::pricing::addon_pack::{PackAmount, addon_credits_description};
 use crate::pricing::{PricingInfoModel, PricingInfoModelEvent};
-use crate::server::ids::ServerId;
 use crate::server::telemetry::TelemetryEvent;
-use crate::settings::ai::AISettings;
+use crate::settings::ai::{AISettings, AISettingsChangedEvent, UsageDisplayUnit};
 use crate::settings_view::settings_page::TOGGLE_BUTTON_RIGHT_PADDING;
-use crate::ui_components::blended_colors;
 use crate::ui_components::buttons::icon_button;
-use crate::ui_components::icons::Icon;
-use crate::ui_components::menu_button::{icon_button_with_context_menu, MenuDirection};
+use crate::ui_components::menu_button::{MenuDirection, icon_button_with_context_menu};
 use crate::ui_components::tab_selector::{self, SettingsTab};
-use crate::view_components::action_button::{ActionButton, PrimaryTheme, SecondaryTheme};
 use crate::view_components::ToastFlavor;
-use crate::workspaces::team::Team;
+use crate::view_components::action_button::{ActionButton, PrimaryTheme, SecondaryTheme};
 use crate::workspaces::update_manager::TeamUpdateManager;
 use crate::workspaces::user_profiles::UserProfiles;
 use crate::workspaces::user_workspaces::{UserWorkspaces, UserWorkspacesEvent};
-use crate::workspaces::workspace::{CustomerType, Workspace};
-use crate::{send_telemetry_from_ctx, WorkspaceAction};
+use crate::workspaces::workspace::{
+    BillingMetadata, CustomerType, Workspace, WorkspaceMemberUsageInfo,
+};
 
 const HEADER_FONT_SIZE: f32 = 16.;
 const OVERAGE_USAGE_LINK_TEXT: &str = "View details on overage usage";
@@ -82,6 +92,8 @@ const SORT_MENU_ITEM_REQUEST_USAGE_DESCENDING_LABEL: &str = "Usage descending";
 const AUTO_RELOAD_EXCEED_LIMIT_WARNING_STRING: &str = "Auto reload is disabled, as the next reload would exceed your monthly spend limit. Increase your limit to use auto reload.";
 const AUTO_RELOAD_DELINQUENT_WARNING_STRING: &str =
     "Restricted due to billing issue. Update your payment method to purchase add-on credits.";
+const AUTO_RELOAD_USAGE_DELINQUENT_WARNING_STRING: &str =
+    "Restricted due to billing issue. Update your payment method to purchase usage.";
 const RESTRICTED_BILLING_USAGE_WARNING_STRING: &str = "Auto reload is disabled due to recent failed reload. Please update your payment method and try again.";
 
 const OVERVIEW_TAB_TEXT: &str = "Overview";
@@ -93,9 +105,11 @@ const ENTERPRISE_USAGE_CALLOUT_BODY_ADMIN_LINK: &str = "visit the admin panel";
 const ENTERPRISE_USAGE_CALLOUT_BODY_ADMIN_SUFFIX: &str = ".";
 const ENTERPRISE_USAGE_CALLOUT_BODY_NON_ADMIN: &str = "Enterprise credit usage isn't fully available in this view yet. Contact a team admin for detailed usage reporting.";
 
-const ADDON_CREDITS_DESCRIPTION: &str = "Add-on credits are purchased in prepaid packages that roll over each billing cycle and expire after one year. The more you purchase, the better the per-credit rate. Once your base plan credits are used, add-on credits will be consumed.";
 const ADDITIONAL_ADDON_CREDITS_DESCRIPTION_FOR_TEAM: &str =
     "Purchased add-on credits are shared across your team.";
+const ADDON_USAGE_DESCRIPTION: &str = "Usage rolls over each billing cycle and expires after one year. Once your included usage is depleted, any additional purchased usage will be consumed.";
+const ADDITIONAL_ADDON_USAGE_DESCRIPTION_FOR_TEAM: &str =
+    "Purchased usage is shared across your team.";
 
 // Cloud agent trial widget constants.
 const AMBIENT_AGENT_TRIAL_TITLE: &str = "Cloud agent trial";
@@ -118,6 +132,56 @@ pub fn create_discount_badge(discount: u32, appearance: &Appearance) -> Box<dyn 
     .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
     .with_background(bg_color)
     .with_uniform_padding(4.)
+    .finish()
+}
+
+/// Formats an add-on credits price premium, expressed in basis points, as a
+/// human-readable percentage (e.g. 1000 -> "10%").
+fn format_addon_premium_percent(premium_bps: i32) -> String {
+    if premium_bps % 100 == 0 {
+        format!("{}%", premium_bps / 100)
+    } else {
+        format!("{:.2}%", premium_bps as f64 / 100.0)
+    }
+}
+
+pub(crate) const CHECKOUT_PENDING_MESSAGE: &str = "Opening your browser to complete your purchase";
+
+/// Renders the savings-framed upsell shown in the add-on credits panel for
+/// plans that purchase at a premium over list price, linking to the upgrade
+/// page.
+pub(crate) fn render_premium_upgrade_savings_note(
+    upgrade_url: String,
+    premium_bps: i32,
+    unit: UsageDisplayUnit,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    let theme = appearance.theme();
+    let percent = format_addon_premium_percent(premium_bps);
+    let purchasable = match unit {
+        UsageDisplayUnit::Credits => "add-on credits",
+        UsageDisplayUnit::Dollars => "usage",
+    };
+    let fragments = vec![
+        FormattedTextFragment::plain_text(format!("Save {percent} on {purchasable} by ")),
+        FormattedTextFragment::hyperlink("upgrading to a Build plan", upgrade_url),
+        FormattedTextFragment::plain_text("."),
+    ];
+
+    FormattedTextElement::new(
+        FormattedText::new([FormattedTextLine::Line(fragments)]),
+        appearance.ui_font_size(),
+        appearance.ui_font_family(),
+        appearance.ui_font_family(),
+        theme.sub_text_color(theme.background()).into(),
+        HighlightedHyperlink::default(),
+    )
+    .with_hyperlink_font_color(theme.accent().into_solid())
+    .register_default_click_handlers_with_action_support(|hyperlink_lens, _, ctx| {
+        if let warpui::elements::HyperlinkLens::Url(url) = hyperlink_lens {
+            ctx.open_url(url);
+        }
+    })
     .finish()
 }
 
@@ -180,6 +244,7 @@ pub(crate) struct ProratedRequestLimitsInfo {
 }
 
 pub struct BillingAndUsagePageView {
+    self_handle: WeakViewHandle<Self>,
     auth_state: Arc<AuthState>,
     overage_limit_modal_state: ModalViewState<Modal<SpendingLimitModal>>,
     addon_credit_modal_state: ModalViewState<Modal<SpendingLimitModal>>,
@@ -207,6 +272,8 @@ pub struct BillingAndUsagePageView {
     load_more_button: ViewHandle<ActionButton>,
     selected_addon_denomination: usize,
     addon_credits_options: Vec<AddonCreditsOption>,
+    /// The display unit the denomination buttons were last built for.
+    addon_display_unit: UsageDisplayUnit,
     addon_credit_denomination_buttons: Vec<ViewHandle<ActionButton>>,
     purchase_addon_credits_loading: bool,
     prorated_request_limits_info_mouse_states: Vec<MouseStateHandle>,
@@ -236,6 +303,7 @@ pub struct BillingAndUsagePageView {
     ambient_trial_new_agent_button: MouseStateHandle,
     ambient_trial_buy_more_button: MouseStateHandle,
     ambient_trial_dismiss_button: MouseStateHandle,
+    chatgpt_manage_usage_button: ViewHandle<ActionButton>,
 }
 
 impl BillingAndUsagePageView {
@@ -274,6 +342,21 @@ impl BillingAndUsagePageView {
         });
         // On page init, fetch the usage history for the current user.
         usage_history_model.update(ctx, |m, ctx| m.refresh_usage_history_async(ctx));
+
+        ctx.subscribe_to_model(&AISettings::handle(ctx), |me, _, event, ctx| {
+            if matches!(event, AISettingsChangedEvent::UsageDisplayUnit { .. }) {
+                me.update_addon_credits_options(ctx);
+                ctx.notify();
+            }
+        });
+
+        if FeatureFlag::ChatGPTSubscription.is_enabled() {
+            ctx.subscribe_to_model(&ApiKeyManager::handle(ctx), |_, _, event, ctx| {
+                if matches!(event, ApiKeyManagerEvent::ChatGPTConnectionUpdated) {
+                    ctx.notify();
+                }
+            });
+        }
 
         let auth_state = AuthStateProvider::as_ref(ctx).get().clone();
 
@@ -340,8 +423,11 @@ impl BillingAndUsagePageView {
                 ctx.dispatch_typed_action(BillingAndUsagePageAction::RenderMoreUsageEntries);
             })
         });
+        let chatgpt_manage_usage_button =
+            ctx.add_typed_action_view(|_| chatgpt_manage_usage_button());
 
         let mut me = Self {
+            self_handle: ctx.handle(),
             auth_state,
             overage_limit_modal_state: ModalViewState::new(overage_limit_modal_view),
             addon_credit_modal_state: ModalViewState::new(addon_credit_modal_view),
@@ -359,6 +445,7 @@ impl BillingAndUsagePageView {
             load_more_button,
             selected_addon_denomination: 0,
             addon_credits_options: Default::default(),
+            addon_display_unit: UsageDisplayUnit::Credits,
             addon_credit_denomination_buttons: Default::default(),
             purchase_addon_credits_loading: false,
             prorated_request_limits_info_mouse_states: Default::default(),
@@ -384,6 +471,7 @@ impl BillingAndUsagePageView {
             ambient_trial_new_agent_button: MouseStateHandle::default(),
             ambient_trial_buy_more_button: MouseStateHandle::default(),
             ambient_trial_dismiss_button: MouseStateHandle::default(),
+            chatgpt_manage_usage_button,
         };
         me.update_addon_credits_options(ctx);
         me.refresh_addon_credits_settings(ctx);
@@ -392,19 +480,13 @@ impl BillingAndUsagePageView {
     }
 
     fn refresh_addon_credits_settings(&mut self, ctx: &mut ViewContext<Self>) {
-        let Some(workspace) = UserWorkspaces::as_ref(ctx).current_workspace() else {
-            return;
-        };
-        let addon_credits_settings = &workspace.settings.addon_credits_settings;
-        if addon_credits_settings.auto_reload_enabled {
-            self.selected_addon_denomination = addon_credits_settings
-                .selected_auto_reload_credit_denomination
-                .and_then(|amount| {
-                    self.addon_credits_options
-                        .iter()
-                        .find_position(|option| option.credits == amount)
-                })
-                .map_or(0, |pair| pair.0);
+        if let Some(workspace) = UserWorkspaces::as_ref(ctx).current_workspace() {
+            let addon_credits_settings = &workspace.settings.addon_credits_settings;
+            if addon_credits_settings.auto_reload_enabled {
+                self.selected_addon_denomination = addon_credits_settings
+                    .selected_auto_reload_option_index(&self.addon_credits_options)
+                    .unwrap_or(0);
+            }
         }
         self.update_denomination_buttons_focus(ctx);
     }
@@ -430,6 +512,7 @@ impl BillingAndUsagePageView {
             UserWorkspacesEvent::TeamsChanged => {
                 self.update_spending_limit_modals(ctx);
                 self.update_prorated_mouse_states(ctx);
+                self.update_addon_credits_options(ctx);
             }
             UserWorkspacesEvent::UpdateWorkspaceSettingsSuccess => {
                 self.update_spending_limit_modals(ctx);
@@ -453,14 +536,24 @@ impl BillingAndUsagePageView {
             }
             UserWorkspacesEvent::PurchaseAddonCreditsSuccess => {
                 self.purchase_addon_credits_loading = false;
-                self.show_toast(
-                    "Successfully purchased add-on credits",
-                    ToastFlavor::Success,
-                    ctx,
-                );
+                let message = match usage_display_unit(ctx) {
+                    UsageDisplayUnit::Credits => "Successfully purchased add-on credits",
+                    UsageDisplayUnit::Dollars => "Successfully purchased usage",
+                };
+                self.show_toast(message, ToastFlavor::Success, ctx);
                 AIRequestUsageModel::handle(ctx).update(ctx, |ai_request_usage_model, ctx| {
                     ai_request_usage_model.refresh_request_usage_async(ctx)
                 });
+            }
+            UserWorkspacesEvent::PurchaseAddonCreditsCheckoutRequired { checkout_url } => {
+                if self.purchase_addon_credits_loading {
+                    self.purchase_addon_credits_loading = false;
+                    ctx.open_url(checkout_url);
+                    self.show_toast(CHECKOUT_PENDING_MESSAGE, ToastFlavor::Default, ctx);
+                    // Credits are granted via webhook once checkout completes;
+                    // `on_page_selected` refreshes billing data when the user
+                    // returns (e.g. via the confirmation page's Open Warp link).
+                }
             }
             UserWorkspacesEvent::PurchaseAddonCreditsRejected(err) => {
                 self.purchase_addon_credits_loading = false;
@@ -524,7 +617,7 @@ impl BillingAndUsagePageView {
             }
             SpendingLimitModalEvent::Update { amount_cents } => {
                 let workspaces = UserWorkspaces::as_ref(ctx);
-                let team_uid = workspaces.current_team_uid();
+                let team_uid = workspaces.team_uid_for_window(ctx.window_id());
                 let usage_settings = workspaces.usage_based_pricing_settings();
 
                 if let Some(team_uid) = team_uid {
@@ -552,7 +645,7 @@ impl BillingAndUsagePageView {
             }
             SpendingLimitModalEvent::Update { amount_cents } => {
                 let workspaces = UserWorkspaces::as_ref(ctx);
-                let team_uid = workspaces.current_team_uid();
+                let team_uid = workspaces.team_uid_for_window(ctx.window_id());
 
                 if let Some(team_uid) = team_uid {
                     UserWorkspaces::handle(ctx).update(ctx, |user_workspaces, ctx| {
@@ -643,26 +736,46 @@ impl BillingAndUsagePageView {
     }
 
     fn update_addon_credits_options(&mut self, ctx: &mut ViewContext<Self>) {
-        self.addon_credits_options = PricingInfoModel::as_ref(ctx)
+        let options = PricingInfoModel::as_ref(ctx)
             .addon_credits_options()
             .map(|opts| opts.to_vec())
             .unwrap_or_default();
-        self.addon_credit_denomination_buttons = self
-            .addon_credits_options
-            .iter()
-            .enumerate()
-            .map(|(i, option)| {
-                ctx.add_typed_action_view(move |_ctx| {
-                    ActionButton::new(option.credits.separate_with_commas(), SecondaryTheme)
-                        .with_icon(Icon::Credits)
-                        .on_click(move |ctx| {
-                            ctx.dispatch_typed_action(
-                                BillingAndUsagePageAction::SelectTopupDenomination(i),
-                            );
-                        })
+        let unit = usage_display_unit(ctx);
+        // Every workspace-metadata poll republishes the (usually unchanged) catalog; rebuilding
+        // the buttons would discard their selection and hover state for nothing.
+        if options == self.addon_credits_options
+            && unit == self.addon_display_unit
+            && !self.addon_credit_denomination_buttons.is_empty()
+        {
+            return;
+        }
+        self.selected_addon_denomination = self
+            .selected_addon_denomination
+            .min(options.len().saturating_sub(1));
+        self.addon_credits_options = options;
+        self.addon_display_unit = unit;
+        self.addon_credit_denomination_buttons =
+            self.addon_credits_options
+                .iter()
+                .enumerate()
+                .map(|(i, option)| {
+                    let amount = PackAmount::of(option, unit);
+                    ctx.add_typed_action_view(move |_ctx| {
+                        let button = ActionButton::new(amount.short_label(), SecondaryTheme)
+                            .on_click(move |ctx| {
+                                ctx.dispatch_typed_action(
+                                    BillingAndUsagePageAction::SelectTopupDenomination(i),
+                                );
+                            });
+                        if amount.is_usage() {
+                            button
+                        } else {
+                            button.with_icon(Icon::Credits)
+                        }
+                    })
                 })
-            })
-            .collect();
+                .collect();
+        self.update_denomination_buttons_focus(ctx);
     }
 
     fn update_prorated_mouse_states(&mut self, ctx: &mut ViewContext<Self>) {
@@ -780,8 +893,11 @@ impl TypedActionView for BillingAndUsagePageView {
                     user_workspaces.generate_stripe_billing_portal_link(*team_uid, ctx);
                 });
             }
-            BillingAndUsagePageAction::OpenAdminPanel { team_uid } => {
+            BillingAndUsagePageAction::OpenTeamAdminPanel { team_uid } => {
                 AdminActions::open_admin_panel(*team_uid, ctx);
+            }
+            BillingAndUsagePageAction::OpenWorkspaceAdminPanel => {
+                AdminActions::open_workspace_admin_panel(ctx);
             }
             BillingAndUsagePageAction::ContactSupport => {
                 AdminActions::contact_support(ctx);
@@ -918,43 +1034,38 @@ impl TypedActionView for BillingAndUsagePageView {
             BillingAndUsagePageAction::SelectTopupDenomination(i) => {
                 self.selected_addon_denomination = *i;
                 self.update_denomination_buttons_focus(ctx);
+                let team_uid = UserWorkspaces::as_ref(ctx).team_uid_for_window(ctx.window_id());
                 UserWorkspaces::handle(ctx).update(ctx, |user_workspaces, ctx| {
-                    let team_uid = user_workspaces.current_team_uid();
                     if let Some((workspace, team_uid)) =
                         user_workspaces.current_workspace().zip(team_uid)
-                    {
-                        if workspace
+                        && workspace
                             .settings
                             .addon_credits_settings
                             .auto_reload_enabled
-                        {
-                            if let Some(option) = self
-                                .addon_credits_options
-                                .get(self.selected_addon_denomination)
-                            {
-                                user_workspaces.update_addon_credits_settings(
-                                    team_uid,
-                                    None,
-                                    None,
-                                    Some(option.credits),
-                                    ctx,
-                                );
-                            }
-                        }
+                        && let Some(option) = self
+                            .addon_credits_options
+                            .get(self.selected_addon_denomination)
+                    {
+                        user_workspaces.update_addon_credits_settings(
+                            team_uid,
+                            None,
+                            None,
+                            Some(option.credits),
+                            ctx,
+                        );
                     }
                 });
                 ctx.notify();
             }
-            BillingAndUsagePageAction::PurchaseAddonCredits { team_uid } => {
-                if let Some(option) = self
+            BillingAndUsagePageAction::PurchaseUsage => {
+                if let Some(usage_cents) = self
                     .addon_credits_options
                     .get(self.selected_addon_denomination)
+                    .and_then(AddonCreditsOption::purchasable_usage_cents)
                 {
-                    let credits = option.credits;
-                    let team_uid = *team_uid;
                     self.purchase_addon_credits_loading = true;
                     UserWorkspaces::handle(ctx).update(ctx, |user_workspaces, ctx| {
-                        user_workspaces.purchase_addon_credits(team_uid, credits, ctx);
+                        user_workspaces.purchase_usage(usage_cents, ctx);
                     });
                     ctx.notify();
                 }
@@ -1019,9 +1130,10 @@ pub enum BillingAndUsagePageAction {
     GenerateStripeBillingPortalLink {
         team_uid: ServerId,
     },
-    OpenAdminPanel {
+    OpenTeamAdminPanel {
         team_uid: ServerId,
     },
+    OpenWorkspaceAdminPanel,
     ContactSupport,
     SignupAnonymousUser,
     AttemptLoginGatedUpgrade,
@@ -1043,9 +1155,7 @@ pub enum BillingAndUsagePageAction {
     },
     RenderMoreUsageEntries,
     SelectTopupDenomination(usize),
-    PurchaseAddonCredits {
-        team_uid: ServerId,
-    },
+    PurchaseUsage,
     ShowAddOnCreditModal,
     UpdateAutoReloadEnabled {
         team_uid: ServerId,
@@ -1082,6 +1192,91 @@ enum Divisor {
     Limit(usize),
 }
 
+/// The dollar values of a usage row's credit figures, when displaying in dollars.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct UsageCents {
+    used: f64,
+    /// `None` when the server left out the limit's dollar value and for rows without a limit of
+    /// their own.
+    limit: Option<f64>,
+}
+
+/// The current user's allowance figures in cents: when displaying in dollars and the server
+/// supplied the used figure. Unlimited subjects keep the credit display.
+fn allowance_usage_cents(
+    unit: UsageDisplayUnit,
+    ai_request_usage_model: &AIRequestUsageModel,
+) -> Option<UsageCents> {
+    match unit {
+        UsageDisplayUnit::Credits => None,
+        UsageDisplayUnit::Dollars if ai_request_usage_model.is_unlimited() => None,
+        UsageDisplayUnit::Dollars => Some(UsageCents {
+            used: ai_request_usage_model.usage_cents_used()?,
+            limit: ai_request_usage_model.included_usage_cents(),
+        }),
+    }
+}
+
+/// A member's allowance figures in cents: when displaying in dollars and the server supplied the
+/// used figure. Unlimited members keep the credit display.
+fn member_usage_cents(
+    unit: UsageDisplayUnit,
+    usage_info: &WorkspaceMemberUsageInfo,
+) -> Option<UsageCents> {
+    match unit {
+        UsageDisplayUnit::Credits => None,
+        UsageDisplayUnit::Dollars if usage_info.is_unlimited => None,
+        UsageDisplayUnit::Dollars => Some(UsageCents {
+            used: usage_info.usage_cents_used_since_last_refresh?.into_inner(),
+            limit: usage_info
+                .included_usage_cents
+                .map(|cents| cents.into_inner()),
+        }),
+    }
+}
+
+/// Whether a usage row shows dollars: only when every figure it displays has a dollar value, so
+/// a row never mixes units.
+fn shows_dollars(divisor: Option<Divisor>, usage_cents: Option<UsageCents>) -> bool {
+    match divisor {
+        Some(Divisor::Limit(_)) => usage_cents.is_some_and(|cents| cents.limit.is_some()),
+        Some(Divisor::Unlimited) | None => usage_cents.is_some(),
+    }
+}
+
+/// Formats a usage row's `used/limit` figure, in dollars when [`shows_dollars`] and otherwise in
+/// credits.
+fn format_usage_count(
+    used: usize,
+    divisor: Option<Divisor>,
+    usage_cents: Option<UsageCents>,
+) -> String {
+    match (divisor, usage_cents) {
+        (
+            Some(Divisor::Limit(_)),
+            Some(UsageCents {
+                used: used_cents,
+                limit: Some(limit_cents),
+            }),
+        ) => format!(
+            "{}/{}",
+            format_dollars(used_cents as f32),
+            format_dollars(limit_cents as f32)
+        ),
+        (Some(Divisor::Limit(limit)), Some(UsageCents { limit: None, .. }) | None) => format!(
+            "{}/{}",
+            used.separate_with_commas(),
+            limit.separate_with_commas()
+        ),
+        (Some(Divisor::Unlimited), Some(cents)) => {
+            format!("{}/Unlimited", format_dollars(cents.used as f32))
+        }
+        (Some(Divisor::Unlimited), None) => format!("{}/Unlimited", used.separate_with_commas()),
+        (None, Some(cents)) => format_dollars(cents.used as f32),
+        (None, None) => used.separate_with_commas(),
+    }
+}
+
 impl BillingAndUsagePageView {
     /// Renders the ambient agent trial widget showing remaining credits and action buttons.
     /// Returns None if the user has no ambient-only credits (None value from server),
@@ -1110,16 +1305,22 @@ impl BillingAndUsagePageView {
             .with_style(Properties::default().weight(Weight::Semibold))
             .finish();
 
-        let credits_text = if credits_remaining == 1 {
-            "1 credit remaining".to_string()
-        } else {
-            format!(
+        let usage_cents_remaining = match usage_display_unit(app) {
+            UsageDisplayUnit::Dollars => {
+                ai_request_usage_model.ambient_only_usage_cents_remaining()
+            }
+            UsageDisplayUnit::Credits => None,
+        };
+        let credits_text = match usage_cents_remaining {
+            Some(cents) => format!("{} remaining", format_dollars(cents as f32)),
+            None if credits_remaining == 1 => "1 credit remaining".to_string(),
+            None => format!(
                 "{} credits remaining",
                 credits_remaining.separate_with_commas()
-            )
+            ),
         };
         let credits_label = Text::new_inline(credits_text, appearance.ui_font_family(), 12.)
-            .with_color(blended_colors::text_sub(theme, theme.surface_1()))
+            .with_color(internal_colors::text_sub(theme, theme.surface_1()))
             .finish();
 
         let left_side = Flex::row()
@@ -1165,8 +1366,8 @@ impl BillingAndUsagePageView {
 
         // Only show "Buy more" button for users not on a paid plan.
         let is_on_paid_plan = UserWorkspaces::as_ref(app)
-            .current_team()
-            .is_some_and(|team| team.billing_metadata.is_user_on_paid_plan());
+            .current_workspace_billing_metadata()
+            .is_some_and(BillingMetadata::is_user_on_paid_plan);
         if !is_on_paid_plan {
             let user_id = AuthStateProvider::as_ref(app).get().user_id();
             let buy_more_button = ui_builder
@@ -1250,13 +1451,13 @@ impl BillingAndUsagePageView {
     fn render_usage_based_pricing_section(
         &self,
         enabled: bool,
-        team: &Team,
+        billing_metadata: &BillingMetadata,
+        team_uid: ServerId,
         appearance: &Appearance,
         app: &AppContext,
         has_admin_permissions: bool,
-        ubp_toggle_loading: bool,
     ) -> Box<dyn Element> {
-        let is_delinquent = team.billing_metadata.is_delinquent_due_to_payment_issue();
+        let is_delinquent = billing_metadata.is_delinquent_due_to_payment_issue();
         let enabled_and_not_delinquent = enabled && !is_delinquent;
 
         let (header_text, description_text) = if has_admin_permissions {
@@ -1281,7 +1482,7 @@ impl BillingAndUsagePageView {
             .ui_builder()
             .paragraph(description_text)
             .with_style(UiComponentStyles {
-                font_color: Some(blended_colors::text_sub(
+                font_color: Some(internal_colors::text_sub(
                     appearance.theme(),
                     appearance.theme().surface_1(),
                 )),
@@ -1300,7 +1501,6 @@ impl BillingAndUsagePageView {
         let mut column = Flex::column();
 
         if has_admin_permissions {
-            let team_uid = team.uid;
             let toggle = appearance
                 .ui_builder()
                 .switch(self.ubp_switch_state.clone())
@@ -1316,7 +1516,7 @@ impl BillingAndUsagePageView {
                     );
                 });
 
-            let toggle = if ubp_toggle_loading || is_delinquent {
+            let toggle = if self.usage_based_pricing_toggle_loading || is_delinquent {
                 toggle.disable().finish()
             } else {
                 toggle.finish()
@@ -1337,7 +1537,7 @@ impl BillingAndUsagePageView {
 
         column.add_child(Container::new(description).with_margin_right(100.).finish());
 
-        if enabled_and_not_delinquent || team.billing_metadata.has_overages_used() {
+        if enabled_and_not_delinquent || billing_metadata.has_overages_used() {
             column.add_child(self.render_monthly_overage_spending_limit(
                 appearance,
                 app,
@@ -1345,7 +1545,7 @@ impl BillingAndUsagePageView {
             ));
             column.add_child(self.render_total_overages_row(appearance, app));
             if let Some(manage_link) =
-                self.render_manage_overages_link(appearance, team.uid, has_admin_permissions)
+                self.render_manage_overages_link(appearance, team_uid, has_admin_permissions)
             {
                 column.add_child(manage_link);
             }
@@ -1390,7 +1590,7 @@ impl BillingAndUsagePageView {
         .finish();
 
         let value = Text::new_inline(spend_limit_text, appearance.ui_font_family(), 12.)
-            .with_color(blended_colors::text_sub(
+            .with_color(internal_colors::text_sub(
                 appearance.theme(),
                 appearance.theme().surface_1(),
             ))
@@ -1595,10 +1795,11 @@ impl BillingAndUsagePageView {
     fn render_addon_credits_panel(
         &self,
         selected_topup_denomination: usize,
-        workspace: &Workspace,
-        team_uid: ServerId,
+        workspace: Option<&Workspace>,
+        team_uid: Option<ServerId>,
         has_admin_permissions: bool,
         bonus_credit_balance: i32,
+        bonus_usage_cents_balance: Option<f64>,
         addon_credits_options: &[AddonCreditsOption],
         addon_credit_denomination_buttons: &[ViewHandle<ActionButton>],
         purchase_addon_credits_loading: bool,
@@ -1610,19 +1811,24 @@ impl BillingAndUsagePageView {
         let bg = appearance.theme().background();
         let ui_builder = appearance.ui_builder();
         let theme = appearance.theme();
+        let unit = usage_display_unit(app);
 
-        let header = Text::new_inline("Add-on credits", appearance.ui_font_family(), 16.)
+        let header_text = match unit {
+            UsageDisplayUnit::Credits => "Add-on credits",
+            UsageDisplayUnit::Dollars => "Add-on usage",
+        };
+        let header = Text::new_inline(header_text, appearance.ui_font_family(), 16.)
             .with_color(fg.into())
             .with_style(Properties::default().weight(Weight::Bold))
             .finish();
 
-        let credits_value = Text::new_inline(
-            bonus_credit_balance.separate_with_commas(),
-            appearance.ui_font_family(),
-            16.,
-        )
-        .with_color(fg.into())
-        .finish();
+        let balance_label = match bonus_usage_cents_balance {
+            Some(cents) => format_dollars(cents as f32),
+            None => bonus_credit_balance.separate_with_commas(),
+        };
+        let credits_value = Text::new_inline(balance_label, appearance.ui_font_family(), 16.)
+            .with_color(fg.into())
+            .finish();
 
         let icon = Container::new(
             ConstrainedBox::new(Icon::Credits.to_warpui_icon(fg).finish())
@@ -1640,36 +1846,47 @@ impl BillingAndUsagePageView {
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .finish();
 
-        let team_can_purchase_addon_credits = UserWorkspaces::as_ref(app)
-            .current_team()
-            .and_then(|team| team.billing_metadata.tier.purchase_add_on_credits_policy)
-            .is_some_and(|policy| policy.enabled);
-        let can_upgrade_to_build = UserWorkspaces::as_ref(app)
-            .current_workspace()
-            .map(|workspace| workspace.billing_metadata.can_upgrade_to_build_plan())
-            .unwrap_or(false);
+        let workspaces = UserWorkspaces::as_ref(app);
+        let purchase_policy = workspaces.purchase_policy();
+        let team_can_purchase_addon_credits =
+            purchase_policy.is_some_and(|policy| policy.allows_purchases());
+        let premium_bps = purchase_policy.map_or(0, |policy| policy.effective_premium_bps());
+        let can_upgrade_to_build = workspace
+            .is_none_or(|workspace| workspace.billing_metadata.can_upgrade_to_build_plan());
+        let upgrade_url = match team_uid {
+            Some(team_uid) => UserWorkspaces::upgrade_link_for_team(team_uid),
+            None => UserWorkspaces::upgrade_link(
+                AuthStateProvider::as_ref(app)
+                    .get()
+                    .user_id()
+                    .unwrap_or_default(),
+            ),
+        };
 
         let no_credits_access_explanation = match (
             team_can_purchase_addon_credits,
             can_upgrade_to_build,
             has_admin_permissions,
         ) {
-            // If the team can purchase addon credits (which implies they're already on a Build-like plan)
-            // and the current user is a team admin, don't show any explanation, so that we show the
-            // fuller experience with the rest of the settings below this.
+            // If addon credits can be purchased in this context (any purchase-enabled plan,
+            // including free plans buying at a premium) and the current user can manage them,
+            // don't show any explanation, so that we show the fuller experience with the rest
+            // of the settings below this.
             (true, _, true) => None,
             // If the team cannot purchase addon credits, but they can upgrade to a Build-like plan,
             // and the current user is an admin, then we show them a nudge to switch to Build.
             (false, true, true) => {
-                let upgrade_url = UserWorkspaces::upgrade_link_for_team(team_uid);
-                let is_legacy_paid = UserWorkspaces::handle(app)
-                    .as_ref(app)
-                    .current_team()
-                    .is_some_and(|team| team.billing_metadata.is_on_legacy_paid_plan());
-                let (link_text, suffix) = if is_legacy_paid {
-                    ("Switch to the Build plan", " to purchase add-on credits.")
+                let upgrade_url = upgrade_url.clone();
+                let is_legacy_paid = workspace
+                    .is_some_and(|workspace| workspace.billing_metadata.is_on_legacy_paid_plan());
+                let link_text = if is_legacy_paid {
+                    "Switch to the Build plan"
                 } else {
-                    ("Upgrade to the Build plan", " to purchase add-on credits.")
+                    "Upgrade to the Build plan"
+                };
+                let suffix = match unit {
+                    UsageDisplayUnit::Credits => " to purchase add-on credits.",
+                    UsageDisplayUnit::Dollars => " to purchase usage.",
                 };
 
                 let text_fragments = vec![
@@ -1709,7 +1926,12 @@ impl BillingAndUsagePageView {
             // they're on an Enterprise-like plan. For admins, we show them a message to contact their
             // Account Executive.
             (false, false, true) => {
-                let paragraph_text = "Contact your Account Executive for more add-on credits.";
+                let paragraph_text = match unit {
+                    UsageDisplayUnit::Credits => {
+                        "Contact your Account Executive for more add-on credits."
+                    }
+                    UsageDisplayUnit::Dollars => "Contact your Account Executive for more usage.",
+                };
                 Some(
                     ui_builder
                         .paragraph(paragraph_text)
@@ -1724,7 +1946,10 @@ impl BillingAndUsagePageView {
             // Every other case relates to not being a team admin. If you aren't an admin, we show
             // a generic message telling you to talk to them.
             (_, _, false) => {
-                let paragraph_text = "Contact a team admin to purchase add-on credits.";
+                let paragraph_text = match unit {
+                    UsageDisplayUnit::Credits => "Contact a team admin to purchase add-on credits.",
+                    UsageDisplayUnit::Dollars => "Contact a team admin to purchase usage.",
+                };
                 Some(
                     ui_builder
                         .paragraph(paragraph_text)
@@ -1755,15 +1980,22 @@ impl BillingAndUsagePageView {
                 .finish();
         }
 
-        let team_member_count = UserWorkspaces::as_ref(app)
-            .current_team()
-            .map(|team| team.members.len())
-            .unwrap_or(1);
+        let team_member_count = workspace.map_or(1, |workspace| workspace.members.len());
 
+        let (description, team_description) = match unit {
+            UsageDisplayUnit::Credits => (
+                addon_credits_description(addon_credits_options),
+                ADDITIONAL_ADDON_CREDITS_DESCRIPTION_FOR_TEAM,
+            ),
+            UsageDisplayUnit::Dollars => (
+                ADDON_USAGE_DESCRIPTION.to_string(),
+                ADDITIONAL_ADDON_USAGE_DESCRIPTION_FOR_TEAM,
+            ),
+        };
         let paragraph_text = if team_member_count > 1 {
-            format!("{ADDON_CREDITS_DESCRIPTION} {ADDITIONAL_ADDON_CREDITS_DESCRIPTION_FOR_TEAM}")
+            format!("{description} {team_description}")
         } else {
-            ADDON_CREDITS_DESCRIPTION.to_string()
+            description
         };
         let paragraph = ui_builder
             .paragraph(paragraph_text)
@@ -1781,15 +2013,26 @@ impl BillingAndUsagePageView {
                 on_click_action: None,
                 secondary_text: None,
                 tooltip_override_text: Some(
-                    "Sets the monthly limit spent on add-on credits".to_string(),
+                    match unit {
+                        UsageDisplayUnit::Credits => {
+                            "Sets the monthly limit spent on add-on credits"
+                        }
+                        UsageDisplayUnit::Dollars => {
+                            "Sets the monthly limit spent on purchased usage"
+                        }
+                    }
+                    .to_string(),
                 ),
             },
         );
 
         let spend_limit_text = workspace
-            .settings
-            .addon_credits_settings
-            .max_monthly_spend_cents
+            .and_then(|workspace| {
+                workspace
+                    .settings
+                    .addon_credits_settings
+                    .max_monthly_spend_cents
+            })
             .map(|cents| format!("${:.2}", cents as f64 / 100.0))
             .unwrap_or_else(|| "$200.00".to_string());
 
@@ -1830,39 +2073,41 @@ impl BillingAndUsagePageView {
                         .with_color(appearance.theme().active_ui_text_color().into())
                         .finish();
 
-                let credits_text = if credits_purchased == 1 {
-                    "1 credit".to_string()
-                } else {
-                    format!("{} credits", credits_purchased.separate_with_commas())
-                };
-
-                let credits_component = Container::new(
-                    Text::new_inline(credits_text, appearance.ui_font_family(), 12.)
-                        .with_color(blended_colors::text_disabled(
-                            appearance.theme(),
-                            appearance.theme().surface_1(),
-                        ))
+                let mut right_side =
+                    Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
+                // Packs shown in dollars are bought as usage, so the credit count they carry is
+                // not a figure the user was shown when buying them.
+                if unit == UsageDisplayUnit::Credits {
+                    right_side.add_child(
+                        Container::new(
+                            Text::new_inline(
+                                PackAmount::Credits(credits_purchased).label(),
+                                appearance.ui_font_family(),
+                                12.,
+                            )
+                            .with_color(internal_colors::text_disabled(
+                                appearance.theme(),
+                                appearance.theme().surface_1(),
+                            ))
+                            .finish(),
+                        )
+                        .with_margin_right(8.)
                         .finish(),
-                )
-                .with_margin_right(8.)
-                .finish();
-
-                let cost_component = Text::new_inline(
-                    format!("${cost_dollars:.2}"),
-                    appearance.ui_font_family(),
-                    12.,
-                )
-                .with_color(blended_colors::text_sub(
-                    appearance.theme(),
-                    appearance.theme().surface_1(),
-                ))
-                .finish();
-
-                let right_side = Flex::row()
-                    .with_child(credits_component)
-                    .with_child(cost_component)
-                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                    .finish();
+                    );
+                }
+                right_side.add_child(
+                    Text::new_inline(
+                        format!("${cost_dollars:.2}"),
+                        appearance.ui_font_family(),
+                        12.,
+                    )
+                    .with_color(internal_colors::text_sub(
+                        appearance.theme(),
+                        appearance.theme().surface_1(),
+                    ))
+                    .finish(),
+                );
+                let right_side = right_side.finish();
 
                 Some(
                     Container::new(
@@ -1884,15 +2129,31 @@ impl BillingAndUsagePageView {
 
         let selected_option = addon_credits_options.get(selected_topup_denomination);
 
-        let auto_reload_enabled = workspace
-            .settings
-            .addon_credits_settings
-            .auto_reload_enabled;
+        let auto_reload_enabled = workspace.is_some_and(|workspace| {
+            workspace
+                .settings
+                .addon_credits_settings
+                .auto_reload_enabled
+        });
 
         let auto_reload_amount = selected_option
-            .map(|option| option.credits.to_string())
+            .map(|option| PackAmount::of(option, unit).label())
             .filter(|_| auto_reload_enabled)
-            .unwrap_or("your selected".to_string());
+            .unwrap_or_else(|| "your selected package".to_string());
+        let auto_reload_description = match unit {
+            UsageDisplayUnit::Credits => format!(
+                "When enabled, auto reload will automatically purchase {auto_reload_amount} when \
+                your add-on credit balance reaches 100 credits remaining."
+            ),
+            UsageDisplayUnit::Dollars => format!(
+                "When enabled, auto reload will automatically purchase {auto_reload_amount} when \
+                your purchased usage runs low."
+            ),
+        };
+        let delinquent_warning = match unit {
+            UsageDisplayUnit::Credits => AUTO_RELOAD_DELINQUENT_WARNING_STRING,
+            UsageDisplayUnit::Dollars => AUTO_RELOAD_USAGE_DELINQUENT_WARNING_STRING,
+        };
         let auto_reload_switch = ui_builder
             .switch(self.auto_reload_switch.clone())
             .check(auto_reload_enabled);
@@ -1902,10 +2163,14 @@ impl BillingAndUsagePageView {
             auto_reload_switch
                 .build()
                 .on_click(move |ctx, _, _| {
-                    ctx.dispatch_typed_action(BillingAndUsagePageAction::UpdateAutoReloadEnabled {
-                        team_uid,
-                        enabled: !auto_reload_enabled,
-                    });
+                    if let Some(team_uid) = team_uid {
+                        ctx.dispatch_typed_action(
+                            BillingAndUsagePageAction::UpdateAutoReloadEnabled {
+                                team_uid,
+                                enabled: !auto_reload_enabled,
+                            },
+                        );
+                    }
                 })
                 .finish()
         };
@@ -1917,10 +2182,7 @@ impl BillingAndUsagePageView {
             Default::default(),
             appearance,
             auto_reload_switch,
-            Some(format!(
-                "When enabled, auto reload will automatically purchase {auto_reload_amount} \
-                credits when your add-on credit balance reaches 100 credits remaining."
-            )),
+            Some(auto_reload_description),
         ))
         .with_padding_right(-TOGGLE_BUTTON_RIGHT_PADDING)
         .finish();
@@ -1935,13 +2197,18 @@ impl BillingAndUsagePageView {
             .finish();
 
         let mut card_content_upper = Flex::column()
-            .with_children([card_header, paragraph, monthly_spend_row])
+            .with_children([card_header, paragraph])
             .with_spacing(8.);
 
+        if team_uid.is_some() {
+            card_content_upper.add_child(monthly_spend_row);
+        }
         if let Some(purchased_row) = purchased_this_month_row {
             card_content_upper.add_child(purchased_row);
         }
-        card_content_upper.add_child(auto_reload_switch);
+        if team_uid.is_some() {
+            card_content_upper.add_child(auto_reload_switch);
+        }
 
         let base_rate = addon_credits_options
             .first()
@@ -1949,7 +2216,7 @@ impl BillingAndUsagePageView {
 
         let (rendered_price, discount_badge) = match selected_option {
             Some(option) => {
-                let price_dollars = option.price_usd_cents as f64 / 100.0;
+                let price_dollars = option.price_usd_cents_with_premium(premium_bps) as f64 / 100.0;
                 let rendered_price = Container::new(
                     Text::new_inline(
                         format!("${price_dollars:.2}"),
@@ -1962,17 +2229,12 @@ impl BillingAndUsagePageView {
                 .with_margin_right(16.)
                 .finish();
 
-                let discount_percent = if base_rate > 0.0 {
-                    let actual_rate = option.rate();
-                    ((base_rate - actual_rate) / base_rate * 100.0).round() as u32
-                } else {
-                    0
-                };
-
-                let discount_badge =
-                    Container::new(create_discount_badge(discount_percent, appearance))
-                        .with_margin_right(8.)
-                        .finish();
+                let discount_badge = Container::new(create_discount_badge(
+                    option.discount_percent(base_rate),
+                    appearance,
+                ))
+                .with_margin_right(8.)
+                .finish();
                 (rendered_price, discount_badge)
             }
             None => (Empty::new().finish(), Empty::new().finish()),
@@ -1984,21 +2246,29 @@ impl BillingAndUsagePageView {
             "Buy".to_string()
         };
 
-        let would_exceed_limit = selected_option.is_some_and(|option| {
-            let purchase_cost_cents = option.price_usd_cents;
-            let monthly_limit_cents = workspace
-                .settings
-                .addon_credits_settings
-                .max_monthly_spend_cents
-                .unwrap_or(20000); // Default $200 limit
+        let would_exceed_limit =
+            workspace
+                .zip(selected_option)
+                .is_some_and(|(workspace, option)| {
+                    let purchase_cost_cents = option.price_usd_cents_with_premium(premium_bps);
+                    let monthly_limit_cents = workspace
+                        .settings
+                        .addon_credits_settings
+                        .max_monthly_spend_cents
+                        .unwrap_or(20000); // Default $200 limit
 
-            let already_spent_cents = workspace.bonus_grants_purchased_this_month.cents_spent;
+                    let already_spent_cents =
+                        workspace.bonus_grants_purchased_this_month.cents_spent;
 
-            (already_spent_cents + purchase_cost_cents) > monthly_limit_cents
-        });
+                    (already_spent_cents + purchase_cost_cents) > monthly_limit_cents
+                });
 
-        let is_buy_button_disabled =
-            purchase_addon_credits_loading || would_exceed_limit || delinquent_due_to_payment_issue;
+        let is_buy_button_disabled = purchase_addon_credits_loading
+            || would_exceed_limit
+            || delinquent_due_to_payment_issue
+            || selected_option
+                .and_then(AddonCreditsOption::purchasable_usage_cents)
+                .is_none();
 
         let button_font_color = is_buy_button_disabled.then_some(
             appearance
@@ -2021,10 +2291,8 @@ impl BillingAndUsagePageView {
                 ..Default::default()
             })
             .build()
-            .on_click(move |ctx, _, _| {
-                ctx.dispatch_typed_action(BillingAndUsagePageAction::PurchaseAddonCredits {
-                    team_uid,
-                });
+            .on_click(|ctx, _, _| {
+                ctx.dispatch_typed_action(BillingAndUsagePageAction::PurchaseUsage);
             });
 
         if is_buy_button_disabled {
@@ -2045,11 +2313,17 @@ impl BillingAndUsagePageView {
 
         if auto_reload_enabled {
             card_content_upper.add_child(buy_row.finish());
-            if delinquent_due_to_payment_issue {
-                card_content_upper.add_child(self.render_warning_row(
+            if premium_bps > 0 {
+                card_content_upper.add_child(render_premium_upgrade_savings_note(
+                    upgrade_url.clone(),
+                    premium_bps,
+                    unit,
                     appearance,
-                    AUTO_RELOAD_DELINQUENT_WARNING_STRING.to_string(),
                 ));
+            }
+            if delinquent_due_to_payment_issue {
+                card_content_upper
+                    .add_child(self.render_warning_row(appearance, delinquent_warning.to_string()));
             } else if would_exceed_limit {
                 card_content_upper.add_child(self.render_warning_row(
                     appearance,
@@ -2076,15 +2350,23 @@ impl BillingAndUsagePageView {
                 buy_row.finish(),
             ];
 
-            if delinquent_due_to_payment_issue {
-                card_content_lower_children.push(self.render_warning_row(
+            if premium_bps > 0 {
+                card_content_lower_children.push(render_premium_upgrade_savings_note(
+                    upgrade_url.clone(),
+                    premium_bps,
+                    unit,
                     appearance,
-                    AUTO_RELOAD_DELINQUENT_WARNING_STRING.to_string(),
                 ));
-            } else if workspace
-                .billing_metadata
-                .has_failed_addon_credit_auto_reload_status()
-            {
+            }
+
+            if delinquent_due_to_payment_issue {
+                card_content_lower_children
+                    .push(self.render_warning_row(appearance, delinquent_warning.to_string()));
+            } else if workspace.is_some_and(|workspace| {
+                workspace
+                    .billing_metadata
+                    .has_failed_addon_credit_auto_reload_status()
+            }) {
                 card_content_lower_children.push(self.render_warning_row(
                     appearance,
                     RESTRICTED_BILLING_USAGE_WARNING_STRING.to_string(),
@@ -2132,8 +2414,8 @@ impl BillingAndUsagePageView {
         app: &AppContext,
     ) -> Box<dyn Element> {
         let billing_metadata = UserWorkspaces::as_ref(app)
-            .current_team()
-            .map(|team| team.billing_metadata.clone())
+            .current_workspace_billing_metadata()
+            .cloned()
             .unwrap_or_default();
         let ai_overages = billing_metadata.ai_overages.as_ref();
         let is_period_over_now = ai_overages
@@ -2178,7 +2460,7 @@ impl BillingAndUsagePageView {
 
         let request_count_component = Container::new(
             Text::new_inline(request_count_label, appearance.ui_font_family(), 12.)
-                .with_color(blended_colors::text_disabled(
+                .with_color(internal_colors::text_disabled(
                     appearance.theme(),
                     appearance.theme().surface_1(),
                 ))
@@ -2188,7 +2470,7 @@ impl BillingAndUsagePageView {
         .finish();
 
         let cost_component = Text::new_inline(cost_label, appearance.ui_font_family(), 12.)
-            .with_color(blended_colors::text_sub(
+            .with_color(internal_colors::text_sub(
                 appearance.theme(),
                 appearance.theme().surface_1(),
             ))
@@ -2201,7 +2483,7 @@ impl BillingAndUsagePageView {
             left_side_component.add_child(
                 Container::new(
                     Text::new_inline(billing_date_text, appearance.ui_font_family(), 12.)
-                        .with_color(blended_colors::text_disabled(
+                        .with_color(internal_colors::text_disabled(
                             appearance.theme(),
                             appearance.theme().surface_1(),
                         ))
@@ -2234,6 +2516,7 @@ impl BillingAndUsagePageView {
         &self,
         used: usize,
         divisor: Option<Divisor>,
+        usage_cents: Option<UsageCents>,
         workspace_is_delinquent_due_to_payment_issue: bool,
         appearance: &Appearance,
         prorated_request_limits_info: Option<ProratedRequestLimitsInfo>,
@@ -2243,9 +2526,10 @@ impl BillingAndUsagePageView {
         let show_alert = workspace_is_delinquent_due_to_payment_issue
             || matches!(divisor, Some(Divisor::Limit(limit)) if used >= limit);
 
-        if let Some(info) = prorated_request_limits_info {
-            if info.is_request_limit_prorated {
-                row.add_child(render_info_icon(
+        if let Some(info) = prorated_request_limits_info
+            && info.is_request_limit_prorated
+        {
+            row.add_child(render_info_icon(
                 appearance,
                 AdditionalInfo::<BillingAndUsagePageAction> {
                     mouse_state: info.mouse_state,
@@ -2257,7 +2541,6 @@ impl BillingAndUsagePageView {
                     },
                 },
             ))
-            }
         }
 
         if show_alert {
@@ -2276,17 +2559,7 @@ impl BillingAndUsagePageView {
         let request_count_label = if workspace_is_delinquent_due_to_payment_issue {
             "Restricted due to billing issue".to_string()
         } else {
-            match divisor {
-                Some(Divisor::Unlimited) => {
-                    format!("{}/Unlimited", used.separate_with_commas())
-                }
-                Some(Divisor::Limit(limit)) => format!(
-                    "{}/{}",
-                    used.separate_with_commas(),
-                    limit.separate_with_commas()
-                ),
-                None => used.separate_with_commas(),
-            }
+            format_usage_count(used, divisor, usage_cents)
         };
 
         row.add_child(
@@ -2298,7 +2571,7 @@ impl BillingAndUsagePageView {
                         if show_alert {
                             Some(appearance.theme().ui_error_color())
                         } else {
-                            Some(blended_colors::text_sub(
+                            Some(internal_colors::text_sub(
                                 appearance.theme(),
                                 appearance.theme().surface_1(),
                             ))
@@ -2327,6 +2600,7 @@ impl BillingAndUsagePageView {
         name: String,
         used: usize,
         divisor: Option<Divisor>,
+        usage_cents: Option<UsageCents>,
         refresh_duration: String,
         workspace_is_delinquent_due_to_payment_issue: bool,
         appearance: &Appearance,
@@ -2337,6 +2611,7 @@ impl BillingAndUsagePageView {
             .with_child(self.render_request_usage_count(
                 used,
                 divisor,
+                usage_cents,
                 workspace_is_delinquent_due_to_payment_issue,
                 appearance,
                 prorated_request_limits_info,
@@ -2361,16 +2636,20 @@ impl BillingAndUsagePageView {
             )
             .finish()
         } else {
-            let header = "Credits";
+            let (header, unit) = if shows_dollars(divisor, usage_cents) {
+                ("Usage", "usage")
+            } else {
+                ("Credits", "credits")
+            };
             let description =
-                format!("This is the {refresh_duration} limit of AI credits for your account.");
+                format!("This is the {refresh_duration} limit of AI {unit} for your account.");
 
             let request_usage_description = FormattedTextElement::from_str(
                 description,
                 appearance.ui_font_family(),
                 appearance.ui_font_size(),
             )
-            .with_color(blended_colors::text_sub(
+            .with_color(internal_colors::text_sub(
                 appearance.theme(),
                 appearance.theme().surface_1(),
             ));
@@ -2384,7 +2663,7 @@ impl BillingAndUsagePageView {
                                 .ui_builder()
                                 .paragraph(header)
                                 .with_style(UiComponentStyles {
-                                    font_color: Some(blended_colors::text_main(
+                                    font_color: Some(internal_colors::text_main(
                                         appearance.theme(),
                                         appearance.theme().surface_1(),
                                     )),
@@ -2434,8 +2713,8 @@ impl BillingAndUsagePageView {
             .format("%b %d at %-I:%M %p")
             .to_string();
         let workspace_is_delinquent_due_to_payment_issue = UserWorkspaces::as_ref(app)
-            .current_team()
-            .map(|team| team.billing_metadata.is_delinquent_due_to_payment_issue())
+            .current_workspace_billing_metadata()
+            .map(BillingMetadata::is_delinquent_due_to_payment_issue)
             .unwrap_or_default();
 
         let mut usage = Flex::column();
@@ -2505,7 +2784,7 @@ impl BillingAndUsagePageView {
             .with_child(
                 Container::new(
                     Text::new_inline("Last 30 days".to_string(), appearance.ui_font_family(), 14.)
-                        .with_color(blended_colors::text_sub(
+                        .with_color(internal_colors::text_sub(
                             appearance.theme(),
                             appearance.theme().surface_1(),
                         ))
@@ -2600,7 +2879,7 @@ impl BillingAndUsagePageView {
                         ConstrainedBox::new(
                             Icon::Conversation
                                 .to_warpui_icon(
-                                    blended_colors::text_sub(
+                                    internal_colors::text_sub(
                                         appearance.theme(),
                                         appearance.theme().surface_1(),
                                     )
@@ -2618,7 +2897,7 @@ impl BillingAndUsagePageView {
                 .with_child(
                     Container::new(
                         Text::new("No usage history", appearance.ui_font_family(), 14.)
-                            .with_color(blended_colors::text_sub(
+                            .with_color(internal_colors::text_sub(
                                 appearance.theme(),
                                 appearance.theme().surface_1(),
                             ))
@@ -2633,7 +2912,7 @@ impl BillingAndUsagePageView {
                         appearance.ui_font_family(),
                         14.,
                     )
-                    .with_color(blended_colors::text_disabled(
+                    .with_color(internal_colors::text_disabled(
                         appearance.theme(),
                         appearance.theme().surface_1(),
                     ))
@@ -2655,7 +2934,7 @@ impl BillingAndUsagePageView {
     /// contact their admin.
     pub fn render_enterprise_usage_card(
         &self,
-        team_uid: ServerId,
+        team_uid: Option<ServerId>,
         has_admin_permissions: bool,
         appearance: &Appearance,
     ) -> Box<dyn Element> {
@@ -2665,7 +2944,7 @@ impl BillingAndUsagePageView {
         let icon = Container::new(
             ConstrainedBox::new(
                 Icon::AlertCircle
-                    .to_warpui_icon(blended_colors::text_sub(theme, theme.surface_1()).into())
+                    .to_warpui_icon(internal_colors::text_sub(theme, theme.surface_1()).into())
                     .finish(),
             )
             .with_width(16.)
@@ -2691,7 +2970,7 @@ impl BillingAndUsagePageView {
             .finish();
 
         // Body text differs for admin vs non-admin
-        let body = if has_admin_permissions {
+        let body = if let Some(team_uid) = team_uid.filter(|_| has_admin_permissions) {
             let admin_panel_url = AdminActions::admin_panel_link_for_team(team_uid);
             let text_fragments = vec![
                 FormattedTextFragment::plain_text(ENTERPRISE_USAGE_CALLOUT_BODY_ADMIN_PREFIX),
@@ -2765,9 +3044,52 @@ impl BillingAndUsagePageView {
             .get()
             .user_email()
             .unwrap_or_default();
-        let team = UserWorkspaces::as_ref(app).current_team();
+        let workspaces = UserWorkspaces::as_ref(app);
+        let team = workspaces.team_for_view_handle(&self.self_handle, app);
+        let billing_metadata = workspaces.current_workspace_billing_metadata();
         let has_admin_permissions =
             team.is_some_and(|team| team.has_admin_permissions(&current_user_email));
+        let unit = usage_display_unit(app);
+
+        if let Some(pool) = AIRequestUsageModel::as_ref(app).workspace_included_usage(app) {
+            let balance_header = Flex::row()
+                .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(
+                    Text::new_inline("Balance", appearance.ui_font_family(), HEADER_FONT_SIZE)
+                        .with_style(Properties::default().weight(Weight::Bold))
+                        .with_color(appearance.theme().active_ui_text_color().into())
+                        .finish(),
+                )
+                .with_child(
+                    icon_button(
+                        appearance,
+                        Icon::Refresh,
+                        false,
+                        self.refresh_icon_mouse_state.clone(),
+                    )
+                    .build()
+                    .on_click(|ctx, _, _| {
+                        ctx.dispatch_typed_action(BillingAndUsagePageAction::RefreshWorkspaceData);
+                    })
+                    .finish(),
+                )
+                .finish();
+            usage.add_child(
+                Container::new(
+                    Flex::column()
+                        .with_child(
+                            Container::new(balance_header)
+                                .with_margin_bottom(12.)
+                                .finish(),
+                        )
+                        .with_child(render_included_usage_card(pool, unit, appearance))
+                        .finish(),
+                )
+                .with_margin_bottom(24.)
+                .finish(),
+            );
+        }
 
         let mut usage_header_right_side = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2776,7 +3098,7 @@ impl BillingAndUsagePageView {
                     .ui_builder()
                     .paragraph(format!("Resets {formatted_next_refresh_time}"))
                     .with_style(UiComponentStyles {
-                        font_color: Some(blended_colors::text_sub(
+                        font_color: Some(internal_colors::text_sub(
                             appearance.theme(),
                             appearance.theme().surface_1(),
                         )),
@@ -2854,23 +3176,53 @@ impl BillingAndUsagePageView {
             usage.add_child(ambient_trial_widget);
         }
 
-        if let (Some(workspace), Some(team)) = (workspace, team) {
-            let bonus_credit_balance =
-                ai_request_usage_model.total_workspace_bonus_credits_remaining(workspace.uid);
+        if let Some(chatgpt_usage_card) =
+            render_chatgpt_usage_card(&self.chatgpt_manage_usage_button, appearance, app)
+        {
+            usage.add_child(chatgpt_usage_card);
+        }
+
+        let show_addon_credits_panel = workspace.is_some()
+            || workspaces
+                .purchase_policy()
+                .is_some_and(|policy| policy.allows_purchases());
+        if show_addon_credits_panel {
+            let bonus_credit_balance = workspace.map_or_else(
+                || ai_request_usage_model.total_user_interactive_bonus_credits_remaining(),
+                |workspace| {
+                    ai_request_usage_model
+                        .total_workspace_and_team_bonus_credits_remaining(workspace.uid)
+                },
+            );
+            let bonus_usage_cents_balance = match unit {
+                UsageDisplayUnit::Dollars => workspace.map_or_else(
+                    || ai_request_usage_model.total_user_interactive_bonus_usage_cents_remaining(),
+                    |workspace| {
+                        ai_request_usage_model
+                            .total_workspace_and_team_bonus_usage_cents_remaining(workspace.uid)
+                    },
+                ),
+                UsageDisplayUnit::Credits => None,
+            };
 
             // Hide addon credits panel for Enterprise PAYG users when they have 0 credits.
-            let is_enterprise_payg_with_zero_credits = workspace
-                .billing_metadata
-                .is_enterprise_pay_as_you_go_enabled()
-                && bonus_credit_balance == 0;
+            let is_enterprise_payg_with_zero_credits = workspace.is_some_and(|workspace| {
+                workspace
+                    .billing_metadata
+                    .is_enterprise_pay_as_you_go_enabled()
+            }) && bonus_credit_balance == 0;
+
+            let can_manage_addon_credits =
+                team.is_none_or(|team| team.has_admin_permissions(&current_user_email));
 
             if !is_enterprise_payg_with_zero_credits {
                 usage.add_child(self.render_addon_credits_panel(
                     self.selected_addon_denomination,
                     workspace,
-                    team.uid,
-                    has_admin_permissions,
+                    team.map(|team| team.uid),
+                    can_manage_addon_credits,
                     bonus_credit_balance,
+                    bonus_usage_cents_balance,
                     &self.addon_credits_options,
                     &self.addon_credit_denomination_buttons,
                     self.purchase_addon_credits_loading,
@@ -2878,6 +3230,21 @@ impl BillingAndUsagePageView {
                     app,
                 ));
             }
+        }
+
+        if workspace.is_some_and(|workspace| workspace.billing_metadata.is_on_scale_plan()) {
+            if workspace_is_delinquent_due_to_payment_issue {
+                usage.add_child(
+                    Text::new(
+                        "Restricted due to billing issue. Contact your team admin to resolve it.",
+                        appearance.ui_font_family(),
+                        12.,
+                    )
+                    .with_color(appearance.theme().ui_error_color())
+                    .finish(),
+                );
+            }
+            return usage.finish();
         }
 
         let usage_header = Container::new(
@@ -2907,20 +3274,19 @@ impl BillingAndUsagePageView {
 
         // For enterprise plan users with base limit = 0, show a limited usage reporting callout
         // as this is not applicable to them
-        if let Some(t) = team {
-            if t.billing_metadata.customer_type == CustomerType::Enterprise
-                && t.billing_metadata
-                    .tier
-                    .warp_ai_policy
-                    .is_some_and(|p| p.limit == 0)
-            {
-                usage.add_child(self.render_enterprise_usage_card(
-                    t.uid,
-                    has_admin_permissions,
-                    appearance,
-                ));
-                return usage.finish();
-            }
+        if let Some(billing_metadata) = billing_metadata
+            && billing_metadata.customer_type == CustomerType::Enterprise
+            && billing_metadata
+                .tier
+                .warp_ai_policy
+                .is_some_and(|p| p.limit == 0)
+        {
+            usage.add_child(self.render_enterprise_usage_card(
+                team.map(|team| team.uid),
+                has_admin_permissions,
+                appearance,
+            ));
+            return usage.finish();
         }
 
         // Show a summed "Team total" row first.
@@ -2931,6 +3297,11 @@ impl BillingAndUsagePageView {
                 .iter()
                 .map(|m| m.usage_info.requests_used_since_last_refresh as usize)
                 .sum();
+            let team_total_usage_cents = workspace_team_members
+                .iter()
+                .map(|m| member_usage_cents(unit, &m.usage_info).map(|cents| cents.used))
+                .sum::<Option<f64>>()
+                .map(|used| UsageCents { used, limit: None });
             let is_unlimited = ai_request_usage_model.is_unlimited();
 
             let team_divisor = if is_unlimited {
@@ -2943,6 +3314,7 @@ impl BillingAndUsagePageView {
                 "Team total".to_string(),
                 team_total_used,
                 team_divisor,
+                team_total_usage_cents,
                 ai_request_usage_model.refresh_duration_to_string(),
                 workspace_is_delinquent_due_to_payment_issue,
                 appearance,
@@ -2986,6 +3358,7 @@ impl BillingAndUsagePageView {
                         } else {
                             Some(Divisor::Limit(member.usage_info.request_limit as usize))
                         },
+                        member_usage_cents(unit, &member.usage_info),
                         ai_request_usage_model.refresh_duration_to_string(),
                         workspace_is_delinquent_due_to_payment_issue,
                         appearance,
@@ -3019,6 +3392,7 @@ impl BillingAndUsagePageView {
                 } else {
                     Some(Divisor::Limit(ai_request_usage_model.request_limit()))
                 },
+                allowance_usage_cents(unit, ai_request_usage_model),
                 ai_request_usage_model.refresh_duration_to_string(),
                 workspace_is_delinquent_due_to_payment_issue,
                 appearance,
@@ -3060,8 +3434,8 @@ impl BillingAndUsagePageView {
 
         let auth_state = AuthStateProvider::as_ref(app).get();
 
-        let upgrade_cta_text_fragments = if let Some(team) =
-            UserWorkspaces::as_ref(app).current_team()
+        let upgrade_cta_text_fragments = if let (Some(team), Some(billing_metadata)) =
+            (team, billing_metadata)
         {
             if workspace_is_delinquent_due_to_payment_issue {
                 if has_admin_permissions {
@@ -3080,11 +3454,11 @@ impl BillingAndUsagePageView {
                         "Contact your team admin to resolve billing issues.",
                     )]
                 }
-            } else if team.billing_metadata.can_upgrade_to_higher_tier_plan() {
+            } else if billing_metadata.can_upgrade_to_higher_tier_plan() {
                 let upgrade_url = UserWorkspaces::upgrade_link_for_team(team.uid);
                 if has_admin_permissions {
-                    if team.billing_metadata.can_upgrade_to_build_plan() {
-                        if team.billing_metadata.is_on_legacy_paid_plan() {
+                    if billing_metadata.can_upgrade_to_build_plan() {
+                        if billing_metadata.is_on_legacy_paid_plan() {
                             vec![
                                 FormattedTextFragment::hyperlink(
                                     "Switch to the Build plan",
@@ -3099,7 +3473,7 @@ impl BillingAndUsagePageView {
                                 "Upgrade to the Build plan",
                                 upgrade_url,
                             )];
-                            if team.billing_metadata.is_byo_api_key_enabled() {
+                            if billing_metadata.is_byo_api_key_enabled() {
                                 fragments.push(FormattedTextFragment::plain_text(" or "));
                                 fragments.push(FormattedTextFragment::hyperlink_action(
                                     "bring your own key",
@@ -3112,7 +3486,7 @@ impl BillingAndUsagePageView {
                             fragments
                         }
                     } else {
-                        let upgrade_text = match team.billing_metadata.customer_type {
+                        let upgrade_text = match billing_metadata.customer_type {
                             CustomerType::Prosumer => "Upgrade to Turbo plan",
                             CustomerType::Turbo => "Upgrade to Lightspeed plan",
                             _ => "Upgrade",
@@ -3125,7 +3499,7 @@ impl BillingAndUsagePageView {
                 } else {
                     vec![]
                 }
-            } else if team.billing_metadata.is_on_build_plan() {
+            } else if billing_metadata.is_on_build_plan() {
                 vec![
                     FormattedTextFragment::hyperlink(
                         "Upgrade to Max",
@@ -3133,7 +3507,7 @@ impl BillingAndUsagePageView {
                     ),
                     FormattedTextFragment::plain_text(" for more AI credits."),
                 ]
-            } else if team.billing_metadata.is_on_build_max_plan() {
+            } else if billing_metadata.is_on_build_max_plan() {
                 vec![
                     FormattedTextFragment::hyperlink(
                         "Switch to Business",
@@ -3143,8 +3517,8 @@ impl BillingAndUsagePageView {
                         " for security features like SSO and automatically applied zero data retention.",
                     ),
                 ]
-            } else if team.billing_metadata.is_on_build_business_plan()
-                || team.billing_metadata.is_on_legacy_business_plan()
+            } else if billing_metadata.is_on_build_business_plan()
+                || billing_metadata.is_on_legacy_business_plan()
             {
                 vec![
                     FormattedTextFragment::hyperlink(
@@ -3153,7 +3527,7 @@ impl BillingAndUsagePageView {
                     ),
                     FormattedTextFragment::plain_text(" for custom limits and dedicated support."),
                 ]
-            } else if !team.billing_metadata.is_usage_based_pricing_toggleable() {
+            } else if !billing_metadata.is_usage_based_pricing_toggleable() {
                 vec![
                     FormattedTextFragment::hyperlink("Contact support", "mailto:support@warp.dev"),
                     FormattedTextFragment::plain_text(" for more AI usage."),
@@ -3161,7 +3535,7 @@ impl BillingAndUsagePageView {
             } else {
                 vec![]
             }
-        } else {
+        } else if billing_metadata.is_none_or(BillingMetadata::can_upgrade_to_build_plan) {
             let user_id = auth_state.user_id().unwrap_or_default();
             let upgrade_url = UserWorkspaces::upgrade_link(user_id);
             let mut fragments = vec![FormattedTextFragment::hyperlink(
@@ -3179,6 +3553,8 @@ impl BillingAndUsagePageView {
                 " for more credits and access to more models.",
             ));
             fragments
+        } else {
+            vec![]
         };
 
         let mut upgrade_cta = FormattedTextElement::new(
@@ -3186,7 +3562,7 @@ impl BillingAndUsagePageView {
             appearance.ui_font_size(),
             appearance.ui_font_family(),
             appearance.ui_font_family(),
-            blended_colors::text_sub(appearance.theme(), appearance.theme().surface_1()),
+            internal_colors::text_sub(appearance.theme(), appearance.theme().surface_1()),
             self.requests_highlight_index.clone(),
         )
         .with_hyperlink_font_color(appearance.theme().accent().into_solid());
@@ -3222,28 +3598,27 @@ impl BillingAndUsagePageView {
                 .finish(),
         );
 
-        let workspaces = UserWorkspaces::as_ref(app);
-        if let Some(team) = workspaces.current_team() {
-            if team.billing_metadata.is_usage_based_pricing_toggleable() {
-                let usage_based_pricing_settings = workspaces.usage_based_pricing_settings();
+        if let (Some(team), Some(billing_metadata)) = (team, billing_metadata)
+            && billing_metadata.is_usage_based_pricing_toggleable()
+        {
+            let usage_based_pricing_settings = workspaces.usage_based_pricing_settings();
 
-                let enabled = self
-                    .usage_based_pricing_toggle_override
-                    .unwrap_or(usage_based_pricing_settings.enabled);
+            let enabled = self
+                .usage_based_pricing_toggle_override
+                .unwrap_or(usage_based_pricing_settings.enabled);
 
-                usage.add_child(
-                    Container::new(self.render_usage_based_pricing_section(
-                        enabled,
-                        team,
-                        appearance,
-                        app,
-                        has_admin_permissions,
-                        self.usage_based_pricing_toggle_loading,
-                    ))
-                    .with_margin_bottom(16.)
-                    .finish(),
-                );
-            }
+            usage.add_child(
+                Container::new(self.render_usage_based_pricing_section(
+                    enabled,
+                    billing_metadata,
+                    team.uid,
+                    appearance,
+                    app,
+                    has_admin_permissions,
+                ))
+                .with_margin_bottom(16.)
+                .finish(),
+            );
         }
 
         usage.finish()
@@ -3406,17 +3781,14 @@ impl BillingAndUsagePageView {
 
     fn render_team_admin_actions(
         &self,
-        team: &Team,
-        _current_user_id: UserUid,
+        team_uid: ServerId,
+        billing_metadata: &BillingMetadata,
+        has_billing_history: bool,
         appearance: &Appearance,
     ) -> Option<Box<dyn Element>> {
-        if team.billing_metadata.customer_type == CustomerType::Enterprise
-            || !team.has_billing_history
-        {
+        if billing_metadata.customer_type == CustomerType::Enterprise || !has_billing_history {
             return None;
         }
-
-        let team_uid = team.uid;
         let content = Container::new(
             appearance
                 .ui_builder()
@@ -3451,16 +3823,16 @@ impl BillingAndUsagePageView {
         )
     }
 
-    fn render_plan_badge_for_team(
+    fn render_plan_badge(
         &self,
-        team: &Team,
+        customer_type: CustomerType,
         appearance: &Appearance,
     ) -> Option<Box<dyn Element>> {
-        if team.billing_metadata.customer_type != CustomerType::Unknown {
+        if customer_type != CustomerType::Unknown {
             Some(
                 Container::new(render_customer_type_badge(
                     appearance,
-                    team.billing_metadata.customer_type.to_display_string(),
+                    customer_type.to_display_string(),
                 ))
                 .with_margin_right(12.)
                 .finish(),
@@ -3492,7 +3864,7 @@ impl BillingAndUsagePageView {
                 )
                 .build()
                 .on_click(move |ctx, _, _| {
-                    ctx.dispatch_typed_action(BillingAndUsagePageAction::OpenAdminPanel {
+                    ctx.dispatch_typed_action(BillingAndUsagePageAction::OpenTeamAdminPanel {
                         team_uid,
                     });
                 })
@@ -3502,18 +3874,13 @@ impl BillingAndUsagePageView {
         .finish()
     }
 
-    fn render_non_team_user_actions(
+    fn render_personal_upgrade_action(
         &self,
         auth_state: &AuthState,
         appearance: &Appearance,
-    ) -> (Box<dyn Element>, Box<dyn Element>) {
+    ) -> Box<dyn Element> {
         let current_user_id = auth_state.user_id().unwrap_or_default();
-
-        let plan_badge = render_customer_type_badge(appearance, "Free".into());
-
-        let badge_element = Container::new(plan_badge).with_margin_right(16.).finish();
-
-        let compare_plans_button = Container::new(
+        Container::new(
             appearance
                 .ui_builder()
                 .button(ButtonVariant::Link, self.admin_panel_link.clone())
@@ -3538,9 +3905,7 @@ impl BillingAndUsagePageView {
                 .finish(),
         )
         .with_margin_left(12.)
-        .finish();
-
-        (badge_element, compare_plans_button)
+        .finish()
     }
 
     fn render_account_info(
@@ -3559,35 +3924,40 @@ impl BillingAndUsagePageView {
         let mut right_side = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_main_axis_alignment(MainAxisAlignment::End);
-
-        let current_user_id = auth_state.user_id().unwrap_or_default();
         let workspaces = UserWorkspaces::as_ref(app);
+        let workspace = workspaces.current_workspace();
+        let billing_metadata = workspaces.current_workspace_billing_metadata();
+        let customer_type = billing_metadata
+            .map(|billing_metadata| billing_metadata.customer_type)
+            .unwrap_or_default();
 
-        if let Some(team) = workspaces.current_team() {
-            if let Some(plan_badge) = self.render_plan_badge_for_team(team, appearance) {
-                right_side.add_child(plan_badge);
-            }
+        if let Some(plan_badge) = self.render_plan_badge(customer_type, appearance) {
+            right_side.add_child(plan_badge);
+        }
 
+        if let Some(team) = workspaces.team_for_view_handle(&self.self_handle, app) {
             let current_user_email = auth_state.user_email().unwrap_or_default();
             let has_admin_permissions = team.has_admin_permissions(&current_user_email);
 
             if has_admin_permissions {
-                if let Some(admin_actions) =
-                    self.render_team_admin_actions(team, current_user_id, appearance)
+                if let (Some(workspace), Some(billing_metadata)) = (workspace, billing_metadata)
+                    && let Some(admin_actions) = self.render_team_admin_actions(
+                        team.uid,
+                        billing_metadata,
+                        workspace.has_billing_history,
+                        appearance,
+                    )
                 {
                     right_side.add_child(admin_actions);
                 }
 
-                if team.billing_metadata.is_enterprise_plan() {
+                if billing_metadata.is_some_and(BillingMetadata::is_enterprise_plan) {
                     let admin_panel_button = self.render_admin_panel_button(team.uid, appearance);
                     right_side.add_child(admin_panel_button);
                 }
             }
-        } else {
-            let (plan_badge, compare_plans_button) =
-                self.render_non_team_user_actions(auth_state, appearance);
-            right_side.add_child(plan_badge);
-            right_side.add_child(compare_plans_button);
+        } else if billing_metadata.is_none_or(BillingMetadata::can_upgrade_to_build_plan) {
+            right_side.add_child(self.render_personal_upgrade_action(auth_state, appearance));
         }
 
         plan_header.add_child(right_side.finish());

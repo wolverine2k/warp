@@ -10,7 +10,7 @@ use warp_core::ui::appearance::Appearance;
 use warpui::{App, SingletonEntity};
 
 use super::{file_attachment_icon, render_file_attachment_metadata};
-use crate::ui_components::icons::Icon;
+use warp_core::ui::icons::Icon;
 
 // ─── Pure icon-mapping tests (no app context) ──────────────────────────────
 

@@ -1,7 +1,7 @@
 [package]
 name = "warpui_core"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 authors.workspace = true
 publish.workspace = true
 license = "MIT"
@@ -23,8 +23,8 @@ settings_value = ["dep:settings_value"]
 test-util = []
 
 [dependencies]
+warp_errors.workspace = true
 anyhow = "1.0"
-async-broadcast.workspace = true
 async-channel.workspace = true
 async-executor = "1.4.1"
 async-task.workspace = true
@@ -45,7 +45,6 @@ futures-util = { version = "0.3", default-features = false }
 image.workspace = true
 minimp4 = { workspace = true, optional = true }
 openh264 = { workspace = true, optional = true }
-infer = "0.19.0"
 instant.workspace = true
 itertools.workspace = true
 lazy_static = "1.4.0"
@@ -71,7 +70,6 @@ rstar = "0.12.2"
 rustc-hash.workspace = true
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json.workspace = true
-similar.workspace = true
 smallvec.workspace = true
 string-offset.workspace = true
 strum.workspace = true
@@ -83,6 +81,7 @@ titlecase = "1.0"
 tokio.workspace = true
 tracing.workspace = true
 trait-set = "0.3.0"
+unicode-segmentation.workspace = true
 vec1.workspace = true
 warp_util.workspace = true
 
@@ -96,6 +95,12 @@ simplelog.workspace = true
 # Enable the `test-util` feature for our own package when running tests.
 warpui_core = { path = ".", features = ["test-util"] }
 
+# The TUI terminal color probe (`runtime/terminal_probe.rs`) needs
+# non-blocking, deadline-bounded reads from stdin (fcntl/poll/read): std has
+# no non-blocking stdin API and crossterm never surfaces OSC replies.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 async-io.workspace = true
 ctrlc.workspace = true
@@ -104,6 +109,7 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))'.dependencies]
 arboard = { workspace = true, features = ["image-data"] }
+infer = "0.19.0"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 gloo.workspace = true
@@ -120,11 +126,7 @@ cfg_aliases.workspace = true
 name = "tui_integration"
 required-features = ["tui"]
 
-# Interactive manual smoke test for the TUI backend; tui-only API.
-[[example]]
-name = "tui_demo"
-required-features = ["tui"]
-
+# Interactive manual smoke tests for the TUI backend; tui-only API.
 [[example]]
 name = "tui_file_viewer"
 required-features = ["tui"]

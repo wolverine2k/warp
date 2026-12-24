@@ -3,35 +3,39 @@ use std::sync::Arc;
 #[cfg(feature = "local_fs")]
 use std::time::Duration;
 
-use chrono::Utc;
+use ai_types::WarpAiExecutionContext;
 use futures::stream::AbortHandle;
 use itertools::Itertools;
 #[cfg_attr(not(feature = "local_fs"), allow(unused_imports))]
 use parking_lot::{FairMutex, Mutex};
 use warp_completer::completer::{
-    self, expand_command_aliases, AliasExpansionResult, CompleterOptions,
-    CompletionsFallbackStrategy, MatchStrategy,
+    self, AliasExpansionResult, CompleterOptions, CompletionsFallbackStrategy, MatchStrategy,
+    expand_command_aliases,
 };
 use warp_completer::meta::Spanned;
-use warp_completer::parsers::hir::{Command, Expression, FlagType};
 use warp_completer::parsers::ParsedExpression;
-use warp_core::features::FeatureFlag;
+use warp_completer::parsers::hir::{Command, Expression, FlagType};
+#[cfg(feature = "local_fs")]
+use warp_core::command::ExitCode;
+use warp_features::FeatureFlag;
 #[cfg(feature = "local_fs")]
 use warpui::r#async::FutureExt;
 use warpui::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity};
 
 use super::generate_ai_input_suggestions::{
-    create_generate_ai_input_suggestions_request, get_context_messages,
     GenerateAIInputSuggestionsRequest, GenerateAIInputSuggestionsResponseV2, NextCommandContext,
+    create_generate_ai_input_suggestions_request, get_context_messages,
 };
 use crate::ai::block_context::BlockContext;
-use crate::ai_assistant::execution_context::WarpAiExecutionContext;
+use crate::ai::blocklist::BlocklistAIController;
 use crate::completer::SessionContext;
 #[cfg(feature = "local_fs")]
-use crate::persistence::{database_file_path_for_scope, establish_ro_connection, PersistenceScope};
-use crate::report_error;
+use crate::persistence::{database_file_path_for_current_scope, establish_ro_connection};
 use crate::server::server_api::{AIApiError, ServerApi};
+use crate::server::team_scope::RequestTeamScope;
 use crate::settings::AISettings;
+#[cfg(feature = "local_fs")]
+use crate::terminal::ShellHost;
 use crate::terminal::event::UserBlockCompleted;
 use crate::terminal::input::{CompleterData, IntelligentAutosuggestionResult};
 use crate::terminal::model::session::Sessions;
@@ -62,15 +66,6 @@ pub fn is_next_command_enabled(app: &warpui::AppContext) -> bool {
         && UserWorkspaces::as_ref(app).is_next_command_enabled()
 }
 
-/// Information about an autosuggestion that would have been made if purely based off history.
-/// If there was no history, history_command_prediction would be an empty string.
-#[derive(Clone, Default, PartialEq, Debug)]
-pub struct HistoryBasedAutosuggestionState {
-    pub history_command_prediction: String,
-    pub history_command_prediction_likelihood: f64,
-    pub total_history_count: usize,
-}
-
 #[derive(Clone, Default, PartialEq)]
 pub enum NextCommandSuggestionState {
     #[default]
@@ -79,14 +74,11 @@ pub enum NextCommandSuggestionState {
     Ready {
         request: Box<GenerateAIInputSuggestionsRequest>,
         response: GenerateAIInputSuggestionsResponseV2,
-        /// How long the request took to complete, in milliseconds.
-        request_duration_ms: i64,
         /// If true, we made a call to an LLM to generate this.
         /// Otherwise it came from history.
         is_from_ai: bool,
         /// If true, this suggestion came from the user explicitly cycling (is not the initial suggestion).
         is_from_cycle: bool,
-        history_based_autosuggestion_state: HistoryBasedAutosuggestionState,
     },
 }
 
@@ -115,24 +107,22 @@ impl NextCommandSuggestionState {
     }
 }
 
-/// Struct storing the result of the zero-state next command suggestion,
-/// used for telemetry purposes.
+/// Zero-state prediction data used when the next command is submitted.
 #[derive(Clone)]
 pub struct ZeroStateSuggestionInfo {
-    pub request: Box<GenerateAIInputSuggestionsRequest>,
-    pub response: GenerateAIInputSuggestionsResponseV2,
-    /// How long the request took to complete, in milliseconds.
-    pub request_duration_ms: i64,
+    pub predicted_command: String,
     /// If true, we made a call to an LLM to generate this.
     /// Otherwise it came from history.
     pub is_from_ai: bool,
-    pub history_based_autosuggestion_state: HistoryBasedAutosuggestionState,
 }
 
 pub struct NextCommandModel {
     sessions: ModelHandle<Sessions>,
     model: Arc<FairMutex<TerminalModel>>,
     server_api: Arc<ServerApi>,
+    /// The window's Agent Mode controller, consulted for the team the window is scoped to
+    /// so next-command requests resolve against that team rather than the server's default.
+    ai_controller: ModelHandle<BlocklistAIController>,
     #[cfg(feature = "local_fs")]
     conn: Option<Arc<Mutex<SqliteConnection>>>,
 
@@ -157,9 +147,10 @@ impl NextCommandModel {
         sessions: ModelHandle<Sessions>,
         model: Arc<FairMutex<TerminalModel>>,
         server_api: Arc<ServerApi>,
+        ai_controller: ModelHandle<BlocklistAIController>,
     ) -> Self {
         #[cfg(feature = "local_fs")]
-        let conn = database_file_path_for_scope(&PersistenceScope::App)
+        let conn = database_file_path_for_current_scope()
             .to_str()
             .and_then(|db_url| {
                 establish_ro_connection(db_url)
@@ -170,6 +161,7 @@ impl NextCommandModel {
             sessions,
             model,
             server_api,
+            ai_controller,
             #[cfg(feature = "local_fs")]
             conn,
             next_command_state: NextCommandSuggestionState::None,
@@ -179,22 +171,33 @@ impl NextCommandModel {
         }
     }
 
-    /// Returns snippets of command history (HistoryContext) that are similar to the completed_block.
-    /// Each HistoryContext contains some sequential commands run in the same session,
-    /// where the last element of HistoryContext.previous_commands is the same as completed_block.
+    /// Returns snippets of command history (HistoryContext) that are similar to a completed
+    /// block's `command`/`pwd`/`exit_code`/`shell_host`. Each HistoryContext contains some
+    /// sequential commands run in the same session, where the last element of
+    /// HistoryContext.previous_commands is the same as `command`.
     /// Returns None if there was a connection issue, and Some(empty vec)
     /// if there is no similar historical context.
+    ///
+    /// Callers resolve these fields ahead of time (rather than taking `&UserBlockCompleted` and a
+    /// `&BlockList` directly) so this can be used from contexts, such as spawned futures, that
+    /// don't have synchronous access to the terminal model.
     #[cfg(feature = "local_fs")]
     pub fn get_similar_history_context(
         conn: &mut SqliteConnection,
-        completed_block: &UserBlockCompleted,
+        command: &str,
+        pwd: &Option<String>,
+        exit_code: ExitCode,
+        shell_host: Option<&ShellHost>,
         num_additional_preceding_commands: usize,
     ) -> Vec<crate::ai::predict::generate_ai_input_suggestions::HistoryContext> {
         // The number of commands from history affects how quickly we "learn" new patterns, the lower the faster.
         let Ok(same_commands_from_history) =
             crate::persistence::commands::get_same_commands_from_history(
                 conn,
-                completed_block,
+                command,
+                pwd,
+                exit_code,
+                shell_host,
                 MAX_NUM_SIMILAR_HISTORY_CONTEXT,
             )
         else {
@@ -272,9 +275,20 @@ impl NextCommandModel {
         #[cfg(feature = "local_fs")]
         if let Some(conn) = conn {
             let mut conn = conn.lock();
+            let serialized_block = block_completed.serialized_block.get_with(|compute| {
+                let model = terminal_model.lock();
+                compute(model.block_list())
+            });
+            let command = block_completed.command.get_with(|compute| {
+                let model = terminal_model.lock();
+                compute(model.block_list())
+            });
             history_contexts = Self::get_similar_history_context(
                 &mut conn,
-                block_completed,
+                command,
+                &serialized_block.pwd,
+                serialized_block.exit_code,
+                serialized_block.shell_host.as_ref(),
                 NUM_ADDITIONAL_PREV_COMMAND_CONTEXT_LLM,
             );
         }
@@ -345,6 +359,8 @@ impl NextCommandModel {
         let server_api = self.server_api.clone();
         let terminal_model = self.model.clone();
         let cached_next_command_context = self.cached_zerostate_next_command_context.clone();
+        let team_scope =
+            RequestTeamScope::from_scope(&self.ai_controller.as_ref(ctx).team_context(ctx));
 
         let completion_context = completer_data.completion_session_context(ctx);
         // This is only needed if we have a prefix.
@@ -368,10 +384,6 @@ impl NextCommandModel {
         self.next_command_abort_handle = Some(
             ctx.spawn(
                 async move {
-                    let mut history_based_autosuggestion_state =
-                        HistoryBasedAutosuggestionState::default();
-                    let start_ts_ms = Utc::now().timestamp_millis();
-
                     let mut next_command_context =
                         if let Some(cached_next_command_context) = cached_next_command_context {
                             cached_next_command_context
@@ -411,12 +423,6 @@ impl NextCommandModel {
                             }
                             let history_command_prediction_likelihood =
                                 *count as f64 / total_history_count as f64;
-                            history_based_autosuggestion_state = HistoryBasedAutosuggestionState {
-                                history_command_prediction: most_likely_next_command.to_owned(),
-                                history_command_prediction_likelihood,
-                                total_history_count,
-                            };
-
                             // If one command is very likely based on history, skip the LLM call and return it directly.
                             // Use history-based autosuggestion if there are a min number of similar cases in history
                             // AND the same command was run at least skip_llm_confidence_threshold of the time.
@@ -448,8 +454,6 @@ impl NextCommandModel {
                                     }),
                                     request,
                                     false,
-                                    start_ts_ms,
-                                    history_based_autosuggestion_state,
                                     false,
                                     next_command_context,
                                 );
@@ -466,11 +470,11 @@ impl NextCommandModel {
                     // For zero-state next command suggestions, return the result immediately.
                     let Some(prefix) = prefix else {
                         return (
-                            server_api.generate_ai_input_suggestions(&request).await,
+                            server_api
+                                .generate_ai_input_suggestions(&request, team_scope)
+                                .await,
                             request,
                             true,
-                            start_ts_ms,
-                            history_based_autosuggestion_state,
                             false,
                             next_command_context,
                         );
@@ -484,13 +488,11 @@ impl NextCommandModel {
                             return (
                                 Ok(GenerateAIInputSuggestionsResponseV2 {
                                     commands: vec![reverse_chronological_command.command.clone()],
-                                ai_queries: vec![],
-                                most_likely_action: reverse_chronological_command.command,
-                            }),
-                            request,
-                            false,
-                            start_ts_ms,
-                                history_based_autosuggestion_state,
+                                    ai_queries: vec![],
+                                    most_likely_action: reverse_chronological_command.command,
+                                }),
+                                request,
+                                false,
                                 false,
                                 next_command_context,
                             );
@@ -527,33 +529,30 @@ impl NextCommandModel {
                             })
                         });
 
-                        if let Some(autosuggestion) = autosuggestion {
-                            if is_command_valid(&autosuggestion, Some(&completion_context), session_env_vars.as_ref()).await {
+                        if let Some(autosuggestion) = autosuggestion
+                            && is_command_valid(&autosuggestion, Some(&completion_context), session_env_vars.as_ref()).await {
                                 return (
                                     Ok(GenerateAIInputSuggestionsResponseV2 {
                                         commands: vec![autosuggestion.clone()],
-                                    ai_queries: vec![],
-                                    most_likely_action: autosuggestion,
-                                }),
-                                request,
-                                false,
-                                    start_ts_ms,
-                                    history_based_autosuggestion_state,
+                                        ai_queries: vec![],
+                                        most_likely_action: autosuggestion,
+                                    }),
+                                    request,
+                                    false,
                                     false,
                                     next_command_context,
                                 );
                             }
-                        }
                     };
 
                     // Only if we have no commands from history and no completions, use the LLM to generate a partial suggestion.
-                    let response = server_api.generate_ai_input_suggestions(&request).await;
+                    let response = server_api
+                        .generate_ai_input_suggestions(&request, team_scope)
+                        .await;
                     (
                         response,
                         request,
                         true,
-                        start_ts_ms,
-                        history_based_autosuggestion_state,
                         false,
                         next_command_context,
                     )
@@ -570,25 +569,13 @@ impl NextCommandModel {
             Result<GenerateAIInputSuggestionsResponseV2, AIApiError>,
             GenerateAIInputSuggestionsRequest,
             bool,
-            i64,
-            HistoryBasedAutosuggestionState,
             bool,
             NextCommandContext,
         ),
         ctx: &mut ModelContext<Self>,
     ) {
         self.next_command_abort_handle = None;
-        let (
-            result,
-            request,
-            is_from_ai,
-            start_ts_ms,
-            history_based_autosuggestion_state,
-            is_from_cycle,
-            next_command_context,
-        ) = result;
-        let end_ts_ms = Utc::now().timestamp_millis();
-        let request_duration_ms = end_ts_ms - start_ts_ms;
+        let (result, request, is_from_ai, is_from_cycle, next_command_context) = result;
         if request.prefix.is_none() {
             self.cached_zerostate_next_command_context = Some(next_command_context);
         }
@@ -607,29 +594,21 @@ impl NextCommandModel {
                     }
                 } else {
                     self.zerostate_suggestion_info = Some(ZeroStateSuggestionInfo {
-                        request: Box::new(request.clone()),
-                        response: response.clone(),
-                        request_duration_ms,
+                        predicted_command: response.most_likely_action.clone(),
                         is_from_ai,
-                        history_based_autosuggestion_state: history_based_autosuggestion_state
-                            .clone(),
                     });
                 }
 
                 self.next_command_state = NextCommandSuggestionState::Ready {
                     request: Box::new(request),
                     response,
-                    request_duration_ms,
                     is_from_ai,
                     is_from_cycle,
-                    history_based_autosuggestion_state,
                 };
                 ctx.emit(NextCommandModelEvent::NextCommandSuggestionReady);
             }
             Err(err) => {
-                report_error!(
-                    anyhow::anyhow!(err).context("Failed to generate Next Command suggestion")
-                );
+                log::error!("Failed to generate Next Command suggestion: {err:#}");
             }
         };
     }
@@ -664,22 +643,20 @@ async fn is_arg_valid(
                 match arg_type {
                     ArgType::File => {
                         let mut path_arg = PathBuf::from(arg.value().as_str());
-                        if path_arg.is_relative() {
-                            if let Ok(working_dir) = PathBuf::try_from(ctx.current_working_directory.clone()) {
+                        if path_arg.is_relative()
+                            && let Ok(working_dir) = PathBuf::try_from(ctx.current_working_directory.clone()) {
                                 path_arg = working_dir.join(path_arg);
                             }
-                        }
                         if path_arg.is_file() {
                             return true;
                         }
                     }
                     ArgType::Folder => {
                         let mut path_arg = PathBuf::from(arg.value().as_str());
-                        if path_arg.is_relative() {
-                            if let Ok(working_dir) = PathBuf::try_from(ctx.current_working_directory.clone()) {
+                        if path_arg.is_relative()
+                            && let Ok(working_dir) = PathBuf::try_from(ctx.current_working_directory.clone()) {
                                 path_arg = working_dir.join(path_arg);
                             }
-                        }
                         if path_arg.is_dir() {
                             return true;
                         }
@@ -767,11 +744,9 @@ pub async fn is_command_valid(
     // We assume the command is valid on parse error because
     // 1. Our completion specs are not always comprehensive (unknown args/options cause parse error)
     // 2. Our parsing logic has some bugs that need to be investigated (INT-816)
-    if classified_command.error.is_some() {
+    if let Some(error) = classified_command.error.as_ref() {
         log::debug!(
-            "Assuming command `{}` is valid because it failed to parse: {:?}",
-            expanded_command_line,
-            classified_command.error.unwrap()
+            "Assuming command `{expanded_command_line}` is valid because it failed to parse: {error:?}"
         );
         return true;
     }
@@ -789,10 +764,10 @@ pub async fn is_command_valid(
     }
     if let Some(flags) = shell_command.args.flags {
         for flag in flags.iter() {
-            if let FlagType::Argument { value } = &flag.flag_type {
-                if !is_arg_valid(&expanded_command_line, value, ctx, session_env_vars).await {
-                    return false;
-                }
+            if let FlagType::Argument { value } = &flag.flag_type
+                && !is_arg_valid(&expanded_command_line, value, ctx, session_env_vars).await
+            {
+                return false;
             }
         }
     }
